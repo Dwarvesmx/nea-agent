@@ -392,3 +392,45 @@ async def test_clip_usa_el_pedido_y_el_despacho_sin_publicar_url_en_la_respuesta
     assert tools.respuesta_verificada("Recibimos tu pago.") == "El pago todavía no está confirmado."
     assert tools.respuesta_verificada("Ya se pagó.") == "El pago todavía no está confirmado."
     await crm.aclose()
+
+
+async def test_clip_automatico_conserva_contratacion_si_falla_la_consulta(respx_mock):
+    import json
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    route = respx_mock.post("http://crm.test/api/bot/comercial").mock(side_effect=[
+        httpx.Response(200, json={"cotizacionId": "q", "version": 1, "estado": "aceptada"}),
+        httpx.Response(200, json={"pedido": {"id": "p", "cotizacion_id": "q", "version": 1, "estado": "pendiente"},
+                                  "clipAutomatico": True}),
+        httpx.ReadTimeout("timeout sintético"),
+    ])
+    tools = ComercialTools(crm, "conv", "dispatch", "inbound", enabled=True,
+                           inbound_text="Sí, acepto la propuesta aprobada.")
+    ref = {"cotizacionId": "q", "version": 1}
+    assert (await tools.execute("comercial_aceptar", ref, "aceptar"))["ok"]
+    result = await tools.execute("comercial_contratar", ref, "contratar")
+    assert result["ok"] and result["data"]["pedido"]["id"] == "p"
+    assert result["data"]["clip"] == {"ok": False, "error": "cobro_no_verificado"}
+    assert tools.pedido["estado"] == "pendiente"
+    auto = json.loads(route.calls[2].request.content)
+    assert (auto["action"], auto["mensajeId"], auto["dispatchId"]) == ("clip_enlace_automatico", "inbound", "dispatch")
+    assert tools.respuesta_verificada("Tu pedido quedó registrado y el pago sigue pendiente.") == (
+        "Tu pedido quedó registrado y el pago sigue pendiente."
+    )
+    await crm.aclose()
+
+
+async def test_clip_automatico_no_reanuda_una_aceptacion_anterior(respx_mock):
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    route = respx_mock.post("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200, json={
+        "pedido": {"id": "p", "cotizacion_id": "q", "version": 1, "estado": "pendiente"}, "clipAutomatico": True,
+    }))
+    tools = ComercialTools(crm, "conv", "dispatch", "inbound", enabled=True)
+    tools.aceptaciones.add(("q", 1))
+    result = await tools.execute("comercial_contratar", {"cotizacionId": "q", "version": 1}, "contratar")
+    assert result["ok"] and "clip" not in result["data"]
+    assert route.call_count == 1
+    await crm.aclose()

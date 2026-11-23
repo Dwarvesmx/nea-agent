@@ -59,6 +59,7 @@ class ComercialTools:
         self.inbound_message_id = inbound_message_id
         self.enabled = enabled
         self.aceptaciones: set[tuple[str, int]] = set()
+        self.aceptaciones_del_turno: set[tuple[str, int]] = set()
         self.pedido: dict[str, Any] | None = None
         self.clip_disponible = False
         self.clip_resultado: dict[str, Any] | None = None
@@ -91,7 +92,7 @@ class ComercialTools:
         if self.referencia_aviso:
             messages.append({'role': 'system', 'content': 'Para autorizar el aviso de la propuesta vigente usa comercial_solicitar_aprobacion con avisar=true y esta referencia confirmada: ' + json.dumps(dict(zip(('cotizacionId', 'version'), self.referencia_aviso))) + '. Si el cliente se refiere a otra propuesta, aclara cuál sin registrar un permiso ni crear una cotización nueva.'})
         if self.clip_disponible:
-            messages.append({"role": "system", "content": "Para el pedido contratado, puedes ofrecer pago con Clip. No prometas tarjeta ni efectivo. Si el cliente pide el enlace, usa comercial_enlace_cobro con la cotización del pedido. Vocero envía el enlace en un mensaje separado. Si ya se envió, indícale que use ese mismo enlace. Para una consulta de pago o una captura, usa comercial_consultar_cobro. Conserva el pedido y su cotización aceptada. Si hay varios pedidos posibles, aclara cuál."})
+            messages.append({"role": "system", "content": "Para el pedido contratado, puedes ofrecer pago con Clip. No prometas tarjeta ni efectivo. Al confirmar una contratación nueva del piloto, la propia herramienta intenta encolar el enlace. Comunica el estado devuelto: pendiente o procesando significa en cola, completado significa aceptado por el proveedor. Si no queda en cola, indica que el pago sigue pendiente y que el envío no se ha confirmado. Para un pedido anterior, usa comercial_enlace_cobro si el cliente pide recuperar el enlace. Vocero lo envía en un mensaje separado. Si ya se envió, indícale que use ese mismo enlace. Para una consulta de pago o una captura, usa comercial_consultar_cobro. Conserva el pedido y su cotización aceptada. Si hay varios pedidos posibles, aclara cuál."})
         if self.actual and self.actual.get('estado') in {'aprobada','aceptada'}:
             importes=(self.actual.get('snapshot') or {}).get('importesMXN',{})
             messages.append({'role':'system','content':'Esta versión concreta YA ESTÁ APROBADA. Su importe final autorizado es '+str(importes.get('unico','el total devuelto por Vocero'))+'. La etiqueta orientativa del producto del catálogo no revoca la aprobación de esta versión. El siguiente paso es aceptación expresa y contratación, no solicitar otra aprobación.'})
@@ -222,23 +223,25 @@ class ComercialTools:
     def schemas(self) -> list[dict[str, Any]]:
         return TOOL_SCHEMAS if self.enabled else []
 
-    async def _cobro_clip(self, name: str, cotizacion_id: str, tool_call_id: str) -> dict[str, Any]:
-        self.pedido = None
+    async def _cobro_clip(self, name: str, cotizacion_id: str, tool_call_id: str, *, automatico: bool = False) -> dict[str, Any]:
+        if not automatico:
+            self.pedido = None
         self.clip_resultado = None
         if not self.dispatch_id or not tool_call_id:
             return {"ok": False, "error": "falta_identidad_operacion"}
-        compartir = name == "comercial_enlace_cobro"
+        compartir = automatico or name == "comercial_enlace_cobro"
+        accion = "clip_enlace_automatico" if automatico else "clip_enlace" if compartir else "clip_estado"
         body = {
-            "action": "clip_enlace" if compartir else "clip_estado",
+            "action": accion,
             "conversationId": self.conversation_id,
             "cotizacionId": cotizacion_id,
             "requestKey": sha256((self.dispatch_id + ":" + tool_call_id).encode()).hexdigest(),
         }
         if compartir:
             body.update({"mensajeId": self.inbound_message_id, "dispatchId": self.dispatch_id})
-        response = await self.crm._request("POST", "/api/bot/comercial", json=body)
+        response = await self.crm._request("POST", "/api/bot/comercial", json=body, **({"timeout": 30.0} if automatico else {}))
         result = response.json()
-        if response.status_code == 409 and (result.get("error") or {}).get("code") == "clip_pedido_con_otro_cobro":
+        if not automatico and response.status_code == 409 and (result.get("error") or {}).get("code") == "clip_pedido_con_otro_cobro":
             # Se conserva el enlace manual que pudo haberse autorizado antes de Clip.
             anterior = await self.crm._request("GET", "/api/bot/comercial",
                 params={"conversationId": self.conversation_id, "cotizacionId": cotizacion_id})
@@ -248,7 +251,10 @@ class ComercialTools:
         estados = {"pendiente", "creando", "incierto", "creacion_rechazada", "generado", "en_verificacion", "pagado", "vencido", "cancelado"}
         if response.status_code != 200 or result.get("estado") not in estados:
             return {"ok": False, "error": "cobro_no_verificado"}
-        self.pedido = {"estado": result.get("estadoPedido"), "cotizacion_id": cotizacion_id}
+        if automatico and self.pedido is not None:
+            self.pedido["estado"] = result.get("estadoPedido")
+        else:
+            self.pedido = {"estado": result.get("estadoPedido"), "cotizacion_id": cotizacion_id}
         self.clip_resultado = {k: result.get(k) for k in ("estado", "estadoPedido", "incidencia", "envio")}
         return {"ok": True, **self.clip_resultado}
 
@@ -373,7 +379,9 @@ class ComercialTools:
             if name == "comercial_aceptar":
                 if (payload.get("estado") != "aceptada" or payload.get("cotizacionId") != args["cotizacionId"] or payload.get("version") != args["version"]):
                     return {"ok": False, "error": "aceptacion_no_confirmada"}
-                self.aceptaciones.add((args["cotizacionId"], args["version"]))
+                ref = (args["cotizacionId"], args["version"])
+                self.aceptaciones.add(ref)
+                self.aceptaciones_del_turno.add(ref)
             if name in {"comercial_catalogo", "comercial_consultar_aprobacion"}:
                 for q in payload.get("cotizaciones", []):
                     if q.get("estado") == "aceptada" and q.get("accepted_message_id") and q.get("version") == q.get("aprobada_version"):
@@ -388,6 +396,14 @@ class ComercialTools:
                 if (not isinstance(pedido.get("id"), str) or not pedido["id"].strip() or pedido.get("cotizacion_id") != args["cotizacionId"] or pedido.get("version") != args["version"] or pedido.get("estado") != "pendiente"):
                     return {"ok": False, "error": "pedido_no_confirmado"}
                 self.pedido = pedido
+                if payload.get("clipAutomatico") is True and (args["cotizacionId"], args["version"]) in self.aceptaciones_del_turno:
+                    self.clip_disponible = True
+                    try:
+                        payload["clip"] = await self._cobro_clip(
+                            name, args["cotizacionId"], tool_call_id, automatico=True,
+                        )
+                    except Exception:
+                        payload["clip"] = {"ok": False, "error": "cobro_no_verificado"}
             if name == "comercial_enlace_cobro":
                 pedidos = payload.get("pedidos", [])
                 pedido = pedidos[0] if pedidos else {}
