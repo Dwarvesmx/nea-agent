@@ -361,3 +361,34 @@ def test_error_aviso_no_borra_precio_y_contratacion_en_parrafos_markdown():
     salida=t.respuesta_verificada(original)
     assert '$1,499' in salida and 'Cómo contratar' in salida and 'aceptación' in salida
     assert 'Tu aviso quedó registrado' not in salida
+
+
+async def test_clip_usa_el_pedido_y_el_despacho_sin_publicar_url_en_la_respuesta(respx_mock):
+    import json
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    respx_mock.get("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(
+        200, json={"clipDisponible": True, "cotizaciones": []}
+    ))
+    route = respx_mock.post("http://crm.test/api/bot/comercial").mock(side_effect=[
+        httpx.Response(200, json={"estado": "generado", "estadoPedido": "pendiente", "envio": "pendiente"}),
+        httpx.Response(200, json={"estado": "en_verificacion", "estadoPedido": "pendiente"}),
+    ])
+    tools = ComercialTools(crm, "conv", "dispatch", "inbound", enabled=True,
+                           inbound_text="Mándame el enlace de Clip para mi pago.")
+    await tools.iniciar([])
+    sent = await tools.execute("comercial_enlace_cobro", {"cotizacionId": "q"}, "link")
+    assert sent["ok"] and "enlace" not in sent
+    assert json.loads(route.calls[0].request.content) | {"requestKey": ""} == {
+        "action": "clip_enlace", "conversationId": "conv", "cotizacionId": "q",
+        "mensajeId": "inbound", "dispatchId": "dispatch", "requestKey": "",
+    }
+    assert "Todavía no tengo confirmación" in tools.respuesta_verificada("Te envié el enlace.")
+    assert "https://" not in tools.respuesta_verificada("Abre https://pago.clip.mx/ejemplo.")
+    state = await tools.execute("comercial_consultar_cobro", {"cotizacionId": "q"}, "verify")
+    assert state["estado"] == "en_verificacion"
+    assert json.loads(route.calls[1].request.content)["action"] == "clip_estado"
+    assert tools.respuesta_verificada("Recibimos tu pago.") == "El pago todavía no está confirmado."
+    assert tools.respuesta_verificada("Ya se pagó.") == "El pago todavía no está confirmado."
+    await crm.aclose()
