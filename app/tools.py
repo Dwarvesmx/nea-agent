@@ -480,6 +480,7 @@ class ToolRuntime:
         comercial_inbound_id: str | None = None,
         comercial_enabled: bool = False,
         comercial_inbound_text: str | None = None,
+        comercial_comprobantes: tuple[str, ...] = (),
     ) -> None:
         self._ctx = ctx
         self._dispatch_id = dispatch_id
@@ -494,6 +495,7 @@ class ToolRuntime:
         self._comercial = ComercialTools(
             ctx.crm, crm_conversation_id, dispatch_id or "", comercial_inbound_id or "",
             enabled=bool(comercial_enabled and dispatch_id and comercial_inbound_id), inbound_text=comercial_inbound_text,
+            comprobantes=comercial_comprobantes,
         )
         self.comercial_ultimo_resultado: dict[str, Any] | None = None
         self._profile = profile or BusinessProfile()
@@ -508,6 +510,10 @@ class ToolRuntime:
 
     def comercial_tools(self) -> list[dict[str, Any]]:
         return self._comercial.schemas()
+
+    @property
+    def comercial_oferta_externa(self) -> bool:
+        return self._comercial.oferta_externa
 
     async def comercial_iniciar(self, messages: list[dict[str, Any]]) -> str | None:
         return await self._comercial.iniciar(messages) if self._comercial.enabled else None

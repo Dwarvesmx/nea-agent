@@ -133,6 +133,7 @@ class InboundMessage:
     media_filename: str | None = None
     media_caption: str | None = None
     media_voice: bool = False
+    comprobante_zernio: bool = False
     location: dict[str, Any] | None = None
     contact_names: list[str] = field(default_factory=list)
     # 031 — Por dónde escribe: whatsapp, instagram, messenger, tiktok… Lo

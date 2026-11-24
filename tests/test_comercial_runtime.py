@@ -93,6 +93,71 @@ def test_continuidad_comercial_no_inventa_aceptacion_o_enlace():
     assert "ORQUESTACIÓN COMERCIAL" not in otro
 
 
+async def test_clip_fuera_del_piloto_no_inventa_tramite_administrativo(respx_mock):
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    consulta = respx_mock.get("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200, json={
+        "cotizaciones": [],
+        "pedidos": [{"id": "pedido", "cotizacion_id": "q", "version": 1, "estado": "pendiente", "enlace": None}],
+    }))
+    crear = respx_mock.post("http://crm.test/api/bot/comercial")
+    tools = ComercialTools(crm, "conv", "despacho", "mensaje", enabled=True,
+                           inbound_text="¿Me compartes el enlace de pago de Clip para el servicio que ya contraté?")
+    await tools.iniciar([])
+    await tools.execute("comercial_consultar_cobro", {"cotizacionId": "q"}, "estado")
+    enlace = await tools.execute("comercial_enlace_cobro", {"cotizacionId": "q"}, "enlace")
+    assert enlace == {"ok": True, "enlace": None, "estado": "pendiente"}
+    assert consulta.call_count == 3 and not crear.called
+
+    borrador = ("Sobre el enlace de pago de Clip: lo consulté y todavía no está disponible — sigue en proceso administrativo. "
+                "En cuanto se genere, te lo comparto por aquí de inmediato...")
+    assert tools.observaciones(borrador)
+    assert tools.respuesta_verificada(borrador) == "Todavía no tengo confirmación del envío del enlace de Clip."
+    assert tools.respuesta_verificada("El pago sigue pendiente.") == "El pago sigue pendiente."
+    await crm.aclose()
+
+
+async def test_contratacion_automatica_envia_las_opciones_en_una_sola_salida(respx_mock):
+    import json
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient('http://crm.test', 'synthetic-commercial-key')
+    post = respx_mock.post('http://crm.test/api/bot/comercial').mock(side_effect=[
+        httpx.Response(200, json={'cotizacionId': 'q', 'version': 1, 'estado': 'aceptada'}),
+        httpx.Response(200, json={
+            'pedido': {'id': 'p', 'cotizacion_id': 'q', 'version': 1, 'estado': 'pendiente'},
+            'opcionesPago': {'disponibles': ['tarjeta', 'oxxo'], 'tarjetas': ['debit'], 'actual': None},
+        }),
+        httpx.Response(200, json={'estado': 'pendiente', 'estadoPedido': 'pendiente', 'opcionesEnviadas': ['clip', 'spei'], 'envio': 'pendiente'}),
+    ])
+    tools = ComercialTools(crm, 'conv', 'd', 'm', enabled=True, inbound_text='Acepto y prefiero OXXO.')
+    assert (await tools.execute('comercial_aceptar', {'cotizacionId': 'q', 'version': 1}, 'aceptar'))['ok']
+    assert (await tools.execute('comercial_contratar', {'cotizacionId': 'q', 'version': 1}, 'contratar'))['ok']
+    body = json.loads(post.calls[-1].request.content)
+    assert (body['action'], body['mensajeId']) == ('clip_enlace_automatico', 'm')
+    assert 'metodoPago' not in body
+    assert tools.oferta_externa
+    await crm.aclose()
+
+
+async def test_comprobante_entra_en_revision_sin_confirmar_pago(respx_mock):
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient('http://crm.test', 'synthetic-commercial-key')
+    respx_mock.get('http://crm.test/api/bot/comercial').mock(return_value=httpx.Response(200, json={
+        'pedidos': [{'cotizacion_id': 'q', 'version': 1, 'opcionesPago': {'speiRegistrado': True}}],
+    }))
+    post = respx_mock.post('http://crm.test/api/bot/comercial').mock(return_value=httpx.Response(200, json={
+        'comprobanteRegistrado': True, 'estado': 'pendiente',
+    }))
+    tools = ComercialTools(crm, 'conv', 'd', 'm', enabled=True, comprobantes=('m',))
+    assert 'quedó en revisión' in await tools.iniciar([])
+    assert b'spei_comprobante' in post.calls[0].request.content
+    assert b'spei_confirmar' not in post.calls[0].request.content
+    await crm.aclose()
+
+
 async def test_registro_opcional_y_contexto_fijado(respx_mock):
     crm = CrmClient("http://crm.test", "synthetic-commercial-key")
     ctx = SimpleNamespace(crm=crm)

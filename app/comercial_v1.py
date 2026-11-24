@@ -29,7 +29,7 @@ TOOL_SCHEMAS = [
     _tool("comercial_consultar_aprobacion", "Recupera versión y decisión actual de la cotización del prospecto, sin cambiarla.", {"cotizacionId": {"type": "string"}}, ["cotizacionId"]),
     _tool("comercial_aceptar", "Registra aceptación explícita de la propuesta aprobada en el mensaje actual. Una afirmación breve solo vale como respuesta inmediata a la pregunta del aviso de aprobación enviado para esa misma versión. Permitir un aviso no es aceptar la propuesta. Si falta evidencia, pide una decisión clara sobre la propuesta aprobada, sin exigir una frase literal. Espera estado=aceptada con cotizacionId/version coincidentes antes de contratar. No implica pago.", _REF, ["cotizacionId", "version"]),
     _tool("comercial_contratar", "Ejecuta solo después de aceptación confirmada por comercial_aceptar o consulta de esa misma versión aceptada. Crea contratación única; éxito requiere pedido.id real, versión coincidente y pago pendiente. Un error no es contratación.", _REF, ["cotizacionId", "version"]),
-    _tool("comercial_consultar_cobro", "Consulta el estado del pedido y confirma pago solo si Vocero lo verificó. Si hay Clip, consulta también vencimiento, envío e incidencias.", {"cotizacionId": {"type": "string"}}, ["cotizacionId"]),
+    _tool("comercial_consultar_cobro", "Consulta el estado del pedido y confirma pago solo si Vocero lo verificó. Consulta envío, vencimiento e incidencias si están disponibles. Un comprobante de transferencia requiere conciliación administrativa y no confirma el abono por sí mismo.", {"cotizacionId": {"type": "string"}}, ["cotizacionId"]),
     _tool("comercial_enlace_cobro", "Si Clip está disponible, solicita a Vocero enviar el enlace al cliente solo cuando lo pide para un pedido contratado. Vocero reutiliza el enlace y evita enviarlo dos veces. No copies ni inventes URLs. Si Clip no está disponible, recupera el enlace manual autorizado como antes.", {"cotizacionId": {"type": "string"}}, ["cotizacionId"]),
 ]
 NAMES = frozenset(t["function"]["name"] for t in TOOL_SCHEMAS)
@@ -52,7 +52,8 @@ def presentacion_mxn(value: Any) -> Any:
 
 
 class ComercialTools:
-    def __init__(self, crm: Any, conversation_id: str, dispatch_id: str, inbound_message_id: str, *, enabled: bool = False, inbound_text: str | None = None) -> None:
+    def __init__(self, crm: Any, conversation_id: str, dispatch_id: str, inbound_message_id: str, *, enabled: bool = False,
+                 inbound_text: str | None = None, comprobantes: tuple[str, ...] = ()) -> None:
         self.crm = crm
         self.conversation_id = conversation_id
         self.dispatch_id = dispatch_id
@@ -62,7 +63,11 @@ class ComercialTools:
         self.aceptaciones_del_turno: set[tuple[str, int]] = set()
         self.pedido: dict[str, Any] | None = None
         self.clip_disponible = False
+        self.pedidos_spei: set[str] = set()
         self.clip_resultado: dict[str, Any] | None = None
+        self.respuesta_metodos: str | None = None
+        self.oferta_externa = False
+        self.comprobantes = comprobantes
         self.intento_cierre = False
         self.inbound_text = inbound_text
         self.iniciado = False
@@ -74,13 +79,40 @@ class ComercialTools:
         self.importes_confirmados: set[int] = set()
 
     async def iniciar(self, messages: list[dict[str, Any]]) -> str | None:
-        if self.iniciado or self.inbound_text is None:
+        if self.iniciado or (self.inbound_text is None and not self.comprobantes):
             return None
         self.iniciado = True
         result = await self.execute("comercial_catalogo", {}, "contexto")
         if not result.get("ok"):
             messages.append({"role":"system","content":"No se pudo comprobar el estado comercial. No afirmes operaciones ni crees una propuesta para resolver un error."})
             return None
+        datos = result.get('data') or {}
+        if self.inbound_text == '[Adjunto no disponible]':
+            return 'No pude abrir el archivo. Si es tu comprobante, reenvíamelo como imagen legible o PDF.'
+        if self.comprobantes:
+            pedidos = [p for p in datos.get('pedidos', []) if (p.get('opcionesPago') or {}).get('speiRegistrado')]
+            if len(pedidos) != 1 or datos.get('nuevoProyectoPendiente'):
+                return '¿Me compartes la referencia o el servicio del pedido al que corresponde el comprobante?'
+            pedido = pedidos[0]
+            registrados = []
+            for mensaje in self.comprobantes:
+                try:
+                    respuesta = await self.crm._request('POST', '/api/bot/comercial', json={
+                        'action': 'spei_comprobante', 'conversationId': self.conversation_id, 'cotizacionId': pedido['cotizacion_id'],
+                        'version': pedido['version'], 'mensajeId': mensaje, 'dispatchId': self.dispatch_id,
+                        'requestKey': sha256(f'{self.dispatch_id}:comprobante:{mensaje}'.encode()).hexdigest(),
+                    })
+                    if respuesta.status_code == 200 and respuesta.json().get('comprobanteRegistrado') is True:
+                        registrados.append(respuesta.json())
+                except Exception:
+                    continue
+            if not registrados:
+                return 'No pude registrar el comprobante. Envíamelo de nuevo como imagen legible o PDF.'
+            if all(r.get('duplicado') for r in registrados):
+                return 'Ese comprobante ya está registrado. Te avisaremos cuando haya una verificación del depósito.'
+            if len(registrados) != len(self.comprobantes):
+                return 'Recibí un comprobante para revisión. Algún archivo no se pudo registrar. Puedes reenviarlo como imagen o PDF.'
+            return 'Recibí tu comprobante y quedó en revisión. Te avisaremos cuando se verifique el depósito.'
         if (result.get('data') or {}).get('nuevoProyectoPendiente'):
             self.actual=None
             messages.append({'role':'system','content':'Vocero confirma un proyecto nuevo sin propuesta propia todavía. Las cotizaciones anteriores son historial de otros proyectos: no pidas su consentimiento ni las continúes por rutina. Responde las preguntas; solo prepara la nueva propuesta si el cliente la solicita.'})
@@ -99,7 +131,12 @@ class ComercialTools:
         return None
 
     async def finalizar(self, text: str | None) -> str | None:
-        return self.respuesta_verificada(text)
+        respuesta = self.respuesta_metodos or self.respuesta_verificada(text)
+        if respuesta and re.search(r'\b(?:Vocero|Nea|Zernio|Coolify|APIs?|webhooks?)\b|comercial_[a-z_]+', respuesta, re.I):
+            respuesta = re.sub(r'\b(?:Vocero|Nea)\b', 'ModoNext', respuesta, flags=re.I)
+            if re.search(r'\b(?:Zernio|Coolify|APIs?|webhooks?)\b|comercial_[a-z_]+', respuesta, re.I):
+                return 'Puedo ayudarte con tu contratación y revisar el estado de tu pago.'
+        return respuesta
 
     def _problema_operacion(self, text: str) -> str | None:
         normal=unicodedata.normalize('NFKD',text).encode('ascii','ignore').decode().lower()
@@ -170,8 +207,20 @@ class ComercialTools:
         return [m.group(0) for m in re.finditer(r'-?\$\s*-?[0-9][0-9,]*(?:\.[0-9]{1,2})?',text)
                 if int(Decimal(m.group(0).replace('$','').replace(',','').strip())*100) not in self.importes_confirmados]
 
+    def _atribuye_enlace_clip_a_tramite(self, text: str | None) -> bool:
+        solicitud = self.inbound_text or ''
+        return bool(
+            re.search(r'\bclip\b', solicitud, re.I)
+            and re.search(r'\b(?:enlace|link)\b', solicitud, re.I)
+            and not (self.pedido or {}).get('enlace')
+            and (self.clip_resultado or {}).get('envio') not in {'pendiente', 'procesando', 'completado'}
+            and re.search(r'\b(?:proceso|tr[aá]mite|revisi[oó]n|gesti[oó]n) administrativ\w*\b', text or '', re.I)
+        )
+
     def observaciones(self, text: str | None) -> list[str]:
         problemas=[]
+        if self._atribuye_enlace_clip_a_tramite(text):
+            problemas.append('Vocero no confirma un trámite administrativo para el enlace de Clip. Indica que el envío no está confirmado y evita prometer un envío futuro.')
         incorrectos=self.importes_no_confirmados(text or '')
         if incorrectos:problemas.append('Estos importes no aparecen en los datos autorizados: '+', '.join(incorrectos)+'. Comunica exactamente importesMXN del producto o snapshot consultado; no redondees ni inventes precios.')
         if self.actual and self.actual.get('estado') in {'aprobada','aceptada'} and re.search(r'(?:precio|importe).{0,50}(?:orientativ|no es final|pendiente de aproba)',text or '',re.I):
@@ -184,7 +233,7 @@ class ComercialTools:
         if self.inbound_text and re.search(r'recomiend|explic|cu[aá]nto|qu[eé] incluye|c[oó]mo.*contrat',self.inbound_text,re.I) and len((text or '').split())<25:
             problemas.append('Responde primero la recomendación, precio, alcance y contratación que el cliente pidió, usando información autorizada; un fallo de aviso no impide explicarlos. Consulta catálogo si falta información. No inventes datos.')
         if not self.clip_disponible and re.search(r'te (?:pas|compart|envi).{0,25}enlace',text or '',re.I) and (not self.pedido or not self.pedido.get('enlace')) and not re.search(r'si.{0,30}(?:existe|disponible|autorizado)',text or '',re.I):
-            problemas.append('No hay un enlace de pago confirmado. No prometas uno disponible; explica que se asociará administrativamente si aún falta. La aceptación puede registrarse por este chat.')
+            problemas.append('No hay un enlace de pago confirmado. Comunica solo su disponibilidad verificada y evita prometer un envío futuro. La aceptación puede registrarse por este chat.')
         if self.error_operacion and not re.search(r'no.{0,25}(?:confirm|registr|autoriz)',text or '',re.I):
             problemas.append('La última operación devolvió error: explica brevemente qué no quedó confirmado. No prometas un aviso inevitable ni afirmes registro; conserva toda la explicación comercial útil.')
         if self.operacion == 'preparar' and self.actual and self.actual.get('estado') == 'pendiente' and not self.error_operacion:
@@ -200,6 +249,8 @@ class ComercialTools:
         return problemas
 
     def respuesta_verificada(self, text: str | None) -> str | None:
+        if self._atribuye_enlace_clip_a_tramite(text):
+            return 'Todavía no tengo confirmación del envío del enlace de Clip.'
         # Última defensa: corrige solo afirmaciones operativas sin evidencia.
         # La reparación conversacional previa la hace el propio modelo.
         # Conserva exactamente los separadores originales (incluidos párrafos y
@@ -223,7 +274,7 @@ class ComercialTools:
     def schemas(self) -> list[dict[str, Any]]:
         return TOOL_SCHEMAS if self.enabled else []
 
-    async def _cobro_clip(self, name: str, cotizacion_id: str, tool_call_id: str, *, automatico: bool = False) -> dict[str, Any]:
+    async def _cobro_clip(self, name: str, cotizacion_id: str, tool_call_id: str, *, automatico: bool = False, metodo: str | None = None) -> dict[str, Any]:
         if not automatico:
             self.pedido = None
         self.clip_resultado = None
@@ -239,6 +290,8 @@ class ComercialTools:
         }
         if compartir:
             body.update({"mensajeId": self.inbound_message_id, "dispatchId": self.dispatch_id})
+        if metodo:
+            body['metodoPago'] = metodo
         response = await self.crm._request("POST", "/api/bot/comercial", json=body, **({"timeout": 30.0} if automatico else {}))
         result = response.json()
         if not automatico and response.status_code == 409 and (result.get("error") or {}).get("code") == "clip_pedido_con_otro_cobro":
@@ -256,6 +309,10 @@ class ComercialTools:
         else:
             self.pedido = {"estado": result.get("estadoPedido"), "cotizacion_id": cotizacion_id}
         self.clip_resultado = {k: result.get(k) for k in ("estado", "estadoPedido", "incidencia", "envio")}
+        if 'opcionesEnviadas' in result:
+            self.clip_resultado['opcionesEnviadas'] = result['opcionesEnviadas']
+        if result.get('metodoPago') in {'tarjeta', 'oxxo', 'spei'}:
+            self.clip_resultado['metodoPago'] = result['metodoPago']
         return {"ok": True, **self.clip_resultado}
 
     def _rechaza_cotizacion(self) -> bool:
@@ -285,7 +342,9 @@ class ComercialTools:
                         'referenciaVigente': {'cotizacionId': cotizacion_id, 'version': version},
                         'instruccion': 'Usa esta referencia solo si el mensaje actual autoriza un aviso para la propuesta vigente. Si hay duda, aclara el alcance sin crear una propuesta.'}
         try:
-            if self.clip_disponible and name in {"comercial_enlace_cobro", "comercial_consultar_cobro"}:
+            if (self.clip_disponible and name in {"comercial_enlace_cobro", "comercial_consultar_cobro"}) or (
+                name == "comercial_consultar_cobro" and args["cotizacionId"] in self.pedidos_spei
+            ):
                 return await self._cobro_clip(name, args["cotizacionId"], tool_call_id)
             if name in {"comercial_aceptar", "comercial_contratar"}:
                 self.intento_cierre = True
@@ -371,6 +430,8 @@ class ComercialTools:
                 self.error_operacion=False
             if name in {'comercial_catalogo','comercial_consultar_aprobacion'}:
                 self.clip_disponible = payload.get('clipDisponible') is True
+                self.pedidos_spei.update(p['cotizacion_id'] for p in payload.get('pedidos', [])
+                                         if (p.get('opcionesPago') or {}).get('actual') == 'spei' and p.get('cotizacion_id'))
                 target=args.get('cotizacionId') or payload.get('negociacionActiva')
                 actual=next((q for q in payload.get('cotizaciones',[]) if q.get('id')==target),None)
                 if actual:
@@ -396,7 +457,18 @@ class ComercialTools:
                 if (not isinstance(pedido.get("id"), str) or not pedido["id"].strip() or pedido.get("cotizacion_id") != args["cotizacionId"] or pedido.get("version") != args["version"] or pedido.get("estado") != "pendiente"):
                     return {"ok": False, "error": "pedido_no_confirmado"}
                 self.pedido = pedido
-                if payload.get("clipAutomatico") is True and (args["cotizacionId"], args["version"]) in self.aceptaciones_del_turno:
+                opciones = payload.get('opcionesPago')
+                if isinstance(opciones, dict):
+                    if (args['cotizacionId'], args['version']) in self.aceptaciones_del_turno:
+                        try:
+                            payload['cobro'] = await self._cobro_clip(name, args['cotizacionId'], tool_call_id, automatico=True)
+                        except Exception:
+                            payload['cobro'] = {'ok': False}
+                    if payload.get('cobro', {}).get('envio') in {'pendiente', 'procesando', 'completado'}:
+                        self.oferta_externa = True
+                    else:
+                        self.respuesta_metodos = 'Tu contratación con ModoNext quedó registrada. Todavía no tengo confirmación de las instrucciones de pago.'
+                elif payload.get("clipAutomatico") is True and (args["cotizacionId"], args["version"]) in self.aceptaciones_del_turno:
                     self.clip_disponible = True
                     try:
                         payload["clip"] = await self._cobro_clip(

@@ -98,6 +98,7 @@ def mensajes_del_despacho(payload: dict[str, Any]) -> list[InboundMessage]:
                 # El CRM no guarda la marca `voice` de Meta. Una nota de voz de
                 # WhatsApp es siempre ogg/opus; un audio adjunto casi nunca.
                 media_voice=isinstance(mime, str) and mime.startswith("audio/ogg"),
+                comprobante_zernio=m.get('comprobanteZernio') is True,
                 location=_ubicacion(m.get("location")),
                 contact_names=_nombres(m.get("contacts")),
                 channel=str(canal) if canal else None,

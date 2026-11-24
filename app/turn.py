@@ -351,7 +351,14 @@ async def run_turn(
     # --- Contenido del turno: texto + multimedia procesada (spec 002) -----
     parts: list[str] = []
     image_uris: list[str] = []
+    comprobantes: list[str] = []
     for m in inbound:
+        if turno.dispatch_id and m.comprobante_zernio and m.wa_message_id and m.type in ('image', 'document') and m.media_mime in {
+            'application/pdf', 'image/png', 'image/jpeg', 'image/webp',
+        }:
+            comprobantes.append(m.wa_message_id)
+            parts.append('[Adjunto recibido]')
+            continue
         if m.text:
             parts.append(m.text)
             continue
@@ -466,6 +473,7 @@ async def run_turn(
         comercial_inbound_id=inbound[-1].wa_message_id if inbound else None,
         comercial_enabled=comercial_disponible,
         comercial_inbound_text=inbound[-1].text if inbound else None,
+        comercial_comprobantes=tuple(comprobantes),
     )
     try:
         final_text = None
@@ -486,7 +494,7 @@ async def run_turn(
     # tiene, o escribió una nota para sí mismo. Se le pide UNA vez más; si
     # vuelve a salir mal, silencio + handoff error, igual que un LLM caído.
     previos = [m.content for m in recientes if m.role == "assistant"]
-    motivo = None if runtime.demo_offer else _respuesta_invalida(final_text, previos)
+    motivo = None if runtime.demo_offer or runtime.comercial_oferta_externa else _respuesta_invalida(final_text, previos)
     if motivo is not None:
         logger.warning("turno %s: la respuesta %s — pido otra", identity, motivo)
         messages.append({"role": "assistant", "content": final_text})
@@ -821,6 +829,8 @@ async def _tool_loop(
         for tc in reply.tool_calls:
             if tc.name in COMERCIAL_TOOLS:
                 result = await runtime.execute_comercial(tc.name, tc.arguments, tc.id)
+                if runtime.comercial_oferta_externa:
+                    return None
             else:
                 result = await runtime.execute(tc.name, tc.arguments)
             if runtime.demo_offer:
