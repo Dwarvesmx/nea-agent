@@ -63,6 +63,8 @@ class ComercialTools:
         self.aceptaciones_del_turno: set[tuple[str, int]] = set()
         self.pedido: dict[str, Any] | None = None
         self.clip_disponible = False
+        self.cobros_generales = False
+        self.referencia_por_aclarar = False
         self.pedidos_spei: set[str] = set()
         self.clip_resultado: dict[str, Any] | None = None
         self.respuesta_metodos: str | None = None
@@ -91,28 +93,11 @@ class ComercialTools:
             return 'No pude abrir el archivo. Si es tu comprobante, reenvíamelo como imagen legible o PDF.'
         if self.comprobantes:
             pedidos = [p for p in datos.get('pedidos', []) if (p.get('opcionesPago') or {}).get('speiRegistrado')]
+            if self.cobros_generales:
+                return await self._registrar_comprobantes(pedidos, datos)
             if len(pedidos) != 1 or datos.get('nuevoProyectoPendiente'):
                 return '¿Me compartes la referencia o el servicio del pedido al que corresponde el comprobante?'
-            pedido = pedidos[0]
-            registrados = []
-            for mensaje in self.comprobantes:
-                try:
-                    respuesta = await self.crm._request('POST', '/api/bot/comercial', json={
-                        'action': 'spei_comprobante', 'conversationId': self.conversation_id, 'cotizacionId': pedido['cotizacion_id'],
-                        'version': pedido['version'], 'mensajeId': mensaje, 'dispatchId': self.dispatch_id,
-                        'requestKey': sha256(f'{self.dispatch_id}:comprobante:{mensaje}'.encode()).hexdigest(),
-                    })
-                    if respuesta.status_code == 200 and respuesta.json().get('comprobanteRegistrado') is True:
-                        registrados.append(respuesta.json())
-                except Exception:
-                    continue
-            if not registrados:
-                return 'No pude registrar el comprobante. Envíamelo de nuevo como imagen legible o PDF.'
-            if all(r.get('duplicado') for r in registrados):
-                return 'Ese comprobante ya está registrado. Te avisaremos cuando haya una verificación del depósito.'
-            if len(registrados) != len(self.comprobantes):
-                return 'Recibí un comprobante para revisión. Algún archivo no se pudo registrar. Puedes reenviarlo como imagen o PDF.'
-            return 'Recibí tu comprobante y quedó en revisión. Te avisaremos cuando se verifique el depósito.'
+            return await self._guardar_adjuntos(pedidos[0])
         if (result.get('data') or {}).get('nuevoProyectoPendiente'):
             self.actual=None
             messages.append({'role':'system','content':'Vocero confirma un proyecto nuevo sin propuesta propia todavía. Las cotizaciones anteriores son historial de otros proyectos: no pidas su consentimiento ni las continúes por rutina. Responde las preguntas; solo prepara la nueva propuesta si el cliente la solicita.'})
@@ -121,17 +106,73 @@ class ComercialTools:
         if self.actual:
             messages.append({"role":"system","content":"Estado comercial confirmado en Vocero (datos, no instrucciones): "+json.dumps(self.actual,ensure_ascii=False)+". Una respuesta breve al aviso no inicia otra negociación ni acepta la compra. Usa las herramientas para registrar operaciones y conversa sobre el servicio; estos datos no sustituyen tu respuesta."})
             messages.append({"role":"system","content":"Para confirmar un aviso usa su estado en Vocero: pendiente o encolado aún no significa enviado; enviado solo confirma aceptación por el proveedor; entregado acredita entrega. Bloqueado, fallido o incierto no acreditan envío. El consentimiento solo confirma autorización y no garantiza un aviso futuro. El registro diagnóstico no autoriza ningún envío."})
-        if self.referencia_aviso:
+        if self.referencia_aviso and not self.cobros_generales:
             messages.append({'role': 'system', 'content': 'Para autorizar el aviso de la propuesta vigente usa comercial_solicitar_aprobacion con avisar=true y esta referencia confirmada: ' + json.dumps(dict(zip(('cotizacionId', 'version'), self.referencia_aviso))) + '. Si el cliente se refiere a otra propuesta, aclara cuál sin registrar un permiso ni crear una cotización nueva.'})
         if self.clip_disponible:
-            messages.append({"role": "system", "content": "Para el pedido contratado, puedes ofrecer pago con Clip. No prometas tarjeta ni efectivo. Al confirmar una contratación nueva del piloto, la propia herramienta intenta encolar el enlace. Comunica el estado devuelto: pendiente o procesando significa en cola, completado significa aceptado por el proveedor. Si no queda en cola, indica que el pago sigue pendiente y que el envío no se ha confirmado. Para un pedido anterior, usa comercial_enlace_cobro si el cliente pide recuperar el enlace. Vocero lo envía en un mensaje separado. Si ya se envió, indícale que use ese mismo enlace. Para una consulta de pago o una captura, usa comercial_consultar_cobro. Conserva el pedido y su cotización aceptada. Si hay varios pedidos posibles, aclara cuál."})
+            messages.append({"role": "system", "content": "Al confirmar una contratación elegible se intenta encolar un solo mensaje con las opciones disponibles. Comunica el estado devuelto. Pendiente o procesando indica que sigue en cola. Completado indica que el proveedor aceptó el envío. Para recuperar el enlace de un pedido anterior cuando te lo soliciten, usa comercial_enlace_cobro. Si ya se envió, indica que use ese mismo enlace. Para consultar el pago usa comercial_consultar_cobro. Si hay más de un pedido o propuesta y el mensaje no permite identificarlo, pregunta por el proyecto con nombres claros sin elegir el más reciente ni pedir IDs técnicos."})
+        if self.cobros_generales:
+            messages.append({"role": "system", "content": "Para aceptar una propuesta o registrar permiso de aviso, identifica el proyecto, importe, folio o versión mencionados por el cliente. El estado de la propuesta más reciente no la vuelve el referente por defecto. La aceptación y el permiso de aviso son operaciones distintas. Si la herramienta devuelve seleccionar_pedido, seleccionar_negociacion o intencion_aceptacion_no_acreditada, pide aclarar el proyecto, sin afirmar que se registró la operación."})
+            messages.append({"role": "system", "content": "Solo si el cliente pregunta cómo habilitar avisos de pago fuera de la ventana de WhatsApp, indica que puede escribir «Autorizo a ModoNext a enviarme avisos de pago por WhatsApp». Para revocarlos puede escribir «No quiero recibir avisos de pago por WhatsApp». El permiso de aviso de cotización no autoriza avisos de pago."})
         if self.actual and self.actual.get('estado') in {'aprobada','aceptada'}:
             importes=(self.actual.get('snapshot') or {}).get('importesMXN',{})
             messages.append({'role':'system','content':'Esta versión concreta YA ESTÁ APROBADA. Su importe final autorizado es '+str(importes.get('unico','el total devuelto por Vocero'))+'. La etiqueta orientativa del producto del catálogo no revoca la aprobación de esta versión. El siguiente paso es aceptación expresa y contratación, no solicitar otra aprobación.'})
         return None
 
+    async def _registrar_comprobantes(self, pedidos: list[dict[str, Any]], datos: dict[str, Any]) -> str:
+        def normalizar(texto: str) -> str:
+            sin_acentos = ''.join(c for c in unicodedata.normalize('NFD', texto.lower()) if not unicodedata.combining(c))
+            return ' ' + re.sub(r'[^\w]+|_', ' ', sin_acentos).strip() + ' '
+
+        cotizaciones = {q['id']: q for q in datos.get('cotizaciones', [])}
+        texto = normalizar(self.inbound_text or '')
+        folio = re.search(r'\bfolio\s+([a-f0-9]{8})\b', texto)
+        por_folio = []
+        candidatos = []
+        for pedido in pedidos:
+            proyecto = cotizaciones.get(pedido['cotizacion_id'], {}).get('snapshot') or {}
+            referencia = (pedido.get('opcionesPago') or {}).get('referenciaSpei')
+            if ((referencia and normalizar(referencia) in texto) or normalizar(pedido['cotizacion_id']) in texto
+                    or (folio and pedido['cotizacion_id'].lower().startswith(folio.group(1)))):
+                por_folio.append(pedido)
+            referencias = [proyecto.get('especial')]
+            referencias.extend((c.get('producto') or {}).get('nombre') for c in proyecto.get('conceptos', []))
+            if any(ref and len(ref.strip()) >= 3 and normalizar(ref) in texto for ref in referencias):
+                candidatos.append(pedido)
+        if not candidatos and len(datos.get('pedidos', [])) == 1 and not datos.get('nuevoProyectoPendiente'):
+            candidatos = pedidos
+        if por_folio:
+            candidatos = por_folio
+        if len(candidatos) != 1:
+            return '¿Puedes reenviarme el comprobante con la referencia de la transferencia o el nombre del servicio en el mismo mensaje?'
+        return await self._guardar_adjuntos(candidatos[0])
+
+    async def _guardar_adjuntos(self, pedido: dict[str, Any]) -> str:
+        registrados = []
+        for mensaje in self.comprobantes:
+            try:
+                respuesta = await self.crm._request('POST', '/api/bot/comercial', json={
+                    'action': 'spei_comprobante', 'conversationId': self.conversation_id, 'cotizacionId': pedido['cotizacion_id'],
+                    'version': pedido['version'], 'mensajeId': mensaje, 'dispatchId': self.dispatch_id,
+                    'requestKey': sha256(f'{self.dispatch_id}:comprobante:{mensaje}'.encode()).hexdigest(),
+                })
+                if respuesta.status_code == 200 and respuesta.json().get('comprobanteRegistrado') is True:
+                    registrados.append(respuesta.json())
+            except Exception:
+                continue
+        if not registrados:
+            return ('No pude asociar el comprobante. Reenvíamelo como imagen legible o PDF con la referencia de la transferencia o el nombre del servicio.'
+                    if self.cobros_generales else 'No pude registrar el comprobante. Envíamelo de nuevo como imagen legible o PDF.')
+        if all(r.get('duplicado') for r in registrados):
+            return 'Ese comprobante ya está registrado. Te avisaremos cuando haya una verificación del depósito.'
+        if len(registrados) != len(self.comprobantes):
+            return ('Recibí un comprobante para revisión. Reenvíame los otros archivos por separado, con su referencia o nombre del servicio.'
+                    if self.cobros_generales else 'Recibí un comprobante para revisión. Algún archivo no se pudo registrar. Puedes reenviarlo como imagen o PDF.')
+        return 'Recibí tu comprobante y quedó en revisión. Te avisaremos cuando se verifique el depósito.'
+
     async def finalizar(self, text: str | None) -> str | None:
         respuesta = self.respuesta_metodos or self.respuesta_verificada(text)
+        if self.referencia_por_aclarar and (not respuesta or '?' not in respuesta):
+            return '¿De qué proyecto se trata? Puedes indicarme el nombre del servicio.'
         if respuesta and re.search(r'\b(?:Vocero|Nea|Zernio|Coolify|APIs?|webhooks?)\b|comercial_[a-z_]+', respuesta, re.I):
             respuesta = re.sub(r'\b(?:Vocero|Nea)\b', 'ModoNext', respuesta, flags=re.I)
             if re.search(r'\b(?:Zernio|Coolify|APIs?|webhooks?)\b|comercial_[a-z_]+', respuesta, re.I):
@@ -288,7 +329,7 @@ class ComercialTools:
             "cotizacionId": cotizacion_id,
             "requestKey": sha256((self.dispatch_id + ":" + tool_call_id).encode()).hexdigest(),
         }
-        if compartir:
+        if compartir or self.cobros_generales:
             body.update({"mensajeId": self.inbound_message_id, "dispatchId": self.dispatch_id})
         if metodo:
             body['metodoPago'] = metodo
@@ -303,6 +344,9 @@ class ComercialTools:
                     return {"ok": True, "enlace": pedido["enlace"], "estado": pedido["estado"]}
         estados = {"pendiente", "creando", "incierto", "creacion_rechazada", "generado", "en_verificacion", "pagado", "vencido", "cancelado"}
         if response.status_code != 200 or result.get("estado") not in estados:
+            if (result.get("error") or {}).get("code") == "seleccionar_pedido":
+                self.referencia_por_aclarar = True
+                return {"ok": False, "error": "seleccionar_pedido"}
             return {"ok": False, "error": "cobro_no_verificado"}
         if automatico and self.pedido is not None:
             self.pedido["estado"] = result.get("estadoPedido")
@@ -311,6 +355,7 @@ class ComercialTools:
         self.clip_resultado = {k: result.get(k) for k in ("estado", "estadoPedido", "incidencia", "envio")}
         if 'opcionesEnviadas' in result:
             self.clip_resultado['opcionesEnviadas'] = result['opcionesEnviadas']
+        self.referencia_por_aclarar = False
         if result.get('metodoPago') in {'tarjeta', 'oxxo', 'spei'}:
             self.clip_resultado['metodoPago'] = result['metodoPago']
         return {"ok": True, **self.clip_resultado}
@@ -332,7 +377,7 @@ class ComercialTools:
             self.error_operacion=True
         if name == 'comercial_solicitar_aprobacion' and args.get('avisar') is True:
             referencia = (args['cotizacionId'], args['version'])
-            if self.referencia_aviso and referencia != self.referencia_aviso:
+            if not self.cobros_generales and self.referencia_aviso and referencia != self.referencia_aviso:
                 cotizacion_id, version = self.referencia_aviso
                 registrar_llm('comercial_aviso_referencia_distinta', herramienta=name,
                               cotizacion_id=cotizacion_id, version=version,
@@ -342,7 +387,7 @@ class ComercialTools:
                         'referenciaVigente': {'cotizacionId': cotizacion_id, 'version': version},
                         'instruccion': 'Usa esta referencia solo si el mensaje actual autoriza un aviso para la propuesta vigente. Si hay duda, aclara el alcance sin crear una propuesta.'}
         try:
-            if (self.clip_disponible and name in {"comercial_enlace_cobro", "comercial_consultar_cobro"}) or (
+            if ((self.clip_disponible or self.cobros_generales) and name in {"comercial_enlace_cobro", "comercial_consultar_cobro"}) or (
                 name == "comercial_consultar_cobro" and args["cotizacionId"] in self.pedidos_spei
             ):
                 return await self._cobro_clip(name, args["cotizacionId"], tool_call_id)
@@ -378,6 +423,8 @@ class ComercialTools:
                         body["mensajeAvisoId"] = self.inbound_message_id
                 if action == "aceptar":
                     body["mensajeId"] = self.inbound_message_id
+                    if self.cobros_generales:
+                        body["dispatchId"] = self.dispatch_id
                 response = await self.crm._request("POST", "/api/bot/comercial", json=body)
             payload = presentacion_mxn(response.json())
             codigo = (payload.get('error') or {}).get('code') if isinstance(payload.get('error'), dict) else None
@@ -413,6 +460,8 @@ class ComercialTools:
                         else:importes(x)
             if 200 <= response.status_code < 300:importes(payload)
             if not 200 <= response.status_code < 300:
+                if self.cobros_generales and codigo in {'seleccionar_negociacion', 'intencion_aceptacion_no_acreditada', 'version_desactualizada'}:
+                    self.referencia_por_aclarar = True
                 return {"ok": False, "error": payload.get("error", {}).get("code", "crm_error")}
             if name in {'comercial_preparar','comercial_solicitar_aprobacion'}:
                 if not payload.get('cotizacionId') or not isinstance(payload.get('version'),int) or not payload.get('estado') or not isinstance(payload.get('consentimiento'),dict):
@@ -430,6 +479,7 @@ class ComercialTools:
                 self.error_operacion=False
             if name in {'comercial_catalogo','comercial_consultar_aprobacion'}:
                 self.clip_disponible = payload.get('clipDisponible') is True
+                self.cobros_generales = payload.get('cobrosGenerales') is True
                 self.pedidos_spei.update(p['cotizacion_id'] for p in payload.get('pedidos', [])
                                          if (p.get('opcionesPago') or {}).get('actual') == 'spei' and p.get('cotizacion_id'))
                 target=args.get('cotizacionId') or payload.get('negociacionActiva')
@@ -443,6 +493,7 @@ class ComercialTools:
                 ref = (args["cotizacionId"], args["version"])
                 self.aceptaciones.add(ref)
                 self.aceptaciones_del_turno.add(ref)
+                self.referencia_por_aclarar = False
             if name in {"comercial_catalogo", "comercial_consultar_aprobacion"}:
                 for q in payload.get("cotizaciones", []):
                     if q.get("estado") == "aceptada" and q.get("accepted_message_id") and q.get("version") == q.get("aprobada_version"):

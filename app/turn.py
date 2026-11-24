@@ -119,6 +119,7 @@ class _Turno:
     handoff: str | None = None
     handoff_managed: bool = False
     dispatch_id: str | None = None
+    atencion_comercial_general: bool = False
 
 
 class TurnoSinCrm(Exception):
@@ -171,6 +172,7 @@ async def handle_flush(
     *,
     propagate_errors: bool = False,
     dispatch_id: str | None = None,
+    atencion_comercial_general: bool = False,
 ) -> None:
     """El turno de un despacho. Sin `propagate_errors`, nunca lanza.
 
@@ -187,7 +189,8 @@ async def handle_flush(
     conversación es. La cola del despacho llama con `propagate_errors`: el
     error sube y es ella la que decide (app/dispatch_worker.py).
     """
-    turno = _Turno(crm_conversation_id=crm_conversation_id or None, dispatch_id=dispatch_id)
+    turno = _Turno(crm_conversation_id=crm_conversation_id or None, dispatch_id=dispatch_id,
+                   atencion_comercial_general=atencion_comercial_general)
     try:
         async with conversation_lock(ctx, identity):
             await run_turn(ctx, identity, items, turno)
@@ -255,7 +258,9 @@ async def run_turn(
 
     # --- Gate 1: allowlist de pruebas (Constitución V) --------------------
     allowed = settings.allowed_identities
-    if allowed and not prueba and canonical_identity(identity) not in allowed:
+    identidad = canonical_identity(identity)
+    admitido_por_lista = not allowed or identidad in allowed
+    if not (admitido_por_lista or prueba or turno.atencion_comercial_general):
         logger.info(
             "allowlist: %s fuera de ALLOWED_WA_IDS — sin respuesta", identity
         )
@@ -276,7 +281,7 @@ async def run_turn(
     # --- Comando /reset (líneas de prueba) --------------------------------
     # Corre ANTES de los gates de aiEnabled/ventana: un reset también debe
     # sacar la conversación de un handoff activo.
-    if canonical_identity(identity) in settings.tester_identities and any(
+    if (admitido_por_lista or prueba) and identidad in settings.tester_identities and any(
         (m.text or "").strip().lower() in RESET_COMMANDS for m in inbound
     ):
         await _run_reset(ctx, conv, identity)
@@ -321,6 +326,9 @@ async def run_turn(
     crm_conv_id = conversation_info.get("id")
     if not crm_conv_id:
         logger.warning("turno %s: contexto sin conversationId — silencio", identity)
+        return
+    if turno.atencion_comercial_general and str(crm_conv_id) != turno.crm_conversation_id:
+        logger.warning("El contexto comercial no coincide con el despacho")
         return
     if not conversation_info.get("aiEnabled", False):
         logger.info("turno %s: aiEnabled=false (handoff activo) — silencio", identity)

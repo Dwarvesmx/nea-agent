@@ -335,6 +335,14 @@ async def _procesar(ctx: AppContext, payload: dict[str, Any], *, durable: bool =
     await handle_flush(
         ctx_turno, identity, mensajes, crm_conversation_id=conversation_id,
         propagate_errors=durable, dispatch_id=dispatch_id or None,
+        atencion_comercial_general=bool(
+            dispatch_id and not ctx.settings.cloud_mode
+            and ctx.settings.crm_organization
+            and (payload.get("organization") or {}).get("id") == ctx.settings.crm_organization
+            and conversation.get("channel") == "whatsapp"
+            and conversation.get("test") is not True
+            and conversation.get("atencionComercialGeneral") is True
+        ),
     )
 
 

@@ -26,7 +26,7 @@ async def lifespan(app):
         raise RuntimeError('Solo PostgreSQL descartable comercial')
     settings = Settings(_env_file=None, crm_base_url='http://127.0.0.1:55548',
                         crm_bot_api_key=os.environ['BOT_API_KEY'],
-                        allowed_wa_ids='525500000001', crm_organization=os.environ['COMERCIAL_BOT_ORG_ID'])
+                        crm_organization=os.environ['COMERCIAL_BOT_ORG_ID'])
     store = PgStore(dsn, 'nea_circuito')
     await store.connect()
     await store.migrate(Path('migrations'))

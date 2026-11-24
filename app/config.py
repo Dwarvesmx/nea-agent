@@ -178,14 +178,11 @@ class Settings(BaseSettings):
     # contesta, se queda la última respuesta. 0 = en cada turno.
     agenda_probe_ttl_seconds: float = Field(default=60.0, ge=0)
 
-    # Guardarraíles y tiempos
+    # En ModoNext general, los despachos WhatsApp comerciales autorizados por
+    # Vocero no requieren que el cliente figure aquí.
     allowed_wa_ids: str = ""
-    # Identidades que pueden usar el comando /reset. Va SEPARADA de
-    # allowed_wa_ids a propósito: en producción esa lista va vacía (el agente
-    # atiende a todos los leads), y cuando el /reset colgaba de ella el
-    # comando quedaba muerto justo donde hace falta — para correr una ronda
-    # de pruebas en vivo había que cerrarle la puerta a los leads reales.
-    tester_wa_ids: str = ""  # CSV; vacía = responde a todos (Constitución V)
+    # CSV de líneas de prueba para /reset. Vacía = comando deshabilitado.
+    tester_wa_ids: str = ""
     followup_hours: float = 4.0
     # Candado de cierre (app/stall.py): cuándo Nea se despide de una
     # conversación que no va a ningún lado y cuánto calla después. Los
@@ -222,8 +219,8 @@ class Settings(BaseSettings):
     # direcciones, como en el contrato.
     crm_brain_secret: str = ""
 
-    # Slug de la organización. Solo se usa para acompañar al secreto; el CRM
-    # verifica que coincidan, así que no sirve de nada acertar uno sin el otro.
+    # Slug en Cloud. En ModoNext self-hosted general, el ID exacto de la
+    # organización permite cotejar el alcance del despacho firmado.
     #
     # **VACÍA en modo cloud = multi-organización.** Entonces esta Nea no
     # sirve a un negocio sino a todos los que el CRM le suscriba: cada
