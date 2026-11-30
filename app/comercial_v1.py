@@ -24,7 +24,7 @@ def _tool(name: str, description: str, properties: dict[str, Any], required: lis
 
 TOOL_SCHEMAS = [
     _tool("comercial_catalogo", "Consulta productos, extras compatibles y condiciones. Los números monetarios originales están en centavos: comunica exclusivamente importesMXN, ya expresados en pesos mexicanos. Orientativo o pendiente no es un precio final autorizado. También recupera las cotizaciones de esta conversación para retomar su id y versión.", {}, []),
-    _tool("comercial_preparar", "Continúa la negociación activa por defecto. Usa nuevaNegociacion=true únicamente para otro proyecto o una segunda solicitud explícita; actualizarAlcance=true para cambiar la misma propuesta y cotizacionId para elegirla. Un Sí nunca crea otra. Prepara cotización con precios calculados por servidor. Solo comunicar como oferta final si estado=aprobada. Si pendiente, es propuesta interna, solicita aprobación y conserva cotizacionId/version. Registra modificaciones sin tarifa autorizada en pendientes con descripcion y solicitud; no inventes productoId, precio cero ni incompatibilidades. Puedes combinar múltiples extras conocidos con pendientes. Si la solicitud no tiene producto aplicable, usa conceptos vacío y registra la necesidad en pendientes para revisión; nunca inventes precios.", {"cotizacionId":{"type":"string"},"nuevaNegociacion":{"type":"boolean"},"actualizarAlcance":{"type":"boolean"},"version":{"type":"integer","minimum":1},"conceptos": {"type": "array", "items": _LINE, "minItems": 0, "maxItems": 40}, "especial": {"type": "string"}, "pendientes": {"type":"array","maxItems":40,"items":{"type":"object","properties":{"descripcion":{"type":"string"},"solicitud":{"type":"string"}},"required":["descripcion","solicitud"],"additionalProperties":False}}}, ["conceptos"]),
+    _tool("comercial_preparar", "Continúa la negociación activa por defecto. Usa nuevaNegociacion=true únicamente para otro proyecto o una segunda solicitud explícita; actualizarAlcance=true para cambiar la misma propuesta y cotizacionId para elegirla. Un sí inmediato a una oferta inequívoca puede autorizar la primera cotización; no autoriza avisos, compras ni un proyecto nuevo. Prepara cotización con precios calculados por servidor. Solo comunicar como oferta final si estado=aprobada. Si pendiente, es propuesta interna, solicita aprobación y conserva cotizacionId/version. Registra modificaciones sin tarifa autorizada en pendientes con descripcion y solicitud; no inventes productoId, precio cero ni incompatibilidades. Puedes combinar múltiples extras conocidos con pendientes. Si la solicitud no tiene producto aplicable, usa conceptos vacío y registra la necesidad en pendientes para revisión; nunca inventes precios.", {"cotizacionId":{"type":"string"},"nuevaNegociacion":{"type":"boolean"},"actualizarAlcance":{"type":"boolean"},"version":{"type":"integer","minimum":1},"conceptos": {"type": "array", "items": _LINE, "minItems": 0, "maxItems": 40}, "especial": {"type": "string"}, "pendientes": {"type":"array","maxItems":40,"items":{"type":"object","properties":{"descripcion":{"type":"string"},"solicitud":{"type":"string"}},"required":["descripcion","solicitud"],"additionalProperties":False}}}, ["conceptos"]),
     _tool("comercial_solicitar_aprobacion", "Registra la solicitud interna sin transferir. Si el mensaje actual pide cotizar y autoriza el aviso por este WhatsApp, primero prepara la cotización y luego usa su ID y versión con avisar=true en el mismo turno. También usa avisar=true ante una afirmación natural a la pregunta vigente de aviso para esa cotización. Vocero verifica el mensaje y el contexto. Confirma el permiso solo si consentimiento.registrado es verdadero. Si falla, explica brevemente que no quedó confirmado. Si falta contexto, registra la solicitud sin avisar y pregunta una vez si quiere el aviso por este WhatsApp cuando aprueben su cotización.", {**_REF, "avisar": {"type": "boolean"}}, ["cotizacionId", "version"]),
     _tool("comercial_consultar_aprobacion", "Recupera versión y decisión actual de la cotización del prospecto, sin cambiarla.", {"cotizacionId": {"type": "string"}}, ["cotizacionId"]),
     _tool("comercial_aceptar", "Registra aceptación explícita de la propuesta aprobada en el mensaje actual. Una afirmación breve solo vale como respuesta inmediata a la pregunta del aviso de aprobación enviado para esa misma versión. Permitir un aviso no es aceptar la propuesta. Si falta evidencia, pide una decisión clara sobre la propuesta aprobada, sin exigir una frase literal. Espera estado=aceptada con cotizacionId/version coincidentes antes de contratar. No implica pago.", _REF, ["cotizacionId", "version"]),
@@ -77,6 +77,8 @@ class ComercialTools:
         self.referencia_aviso: tuple[str, int] | None = None
         self.operacion: str | None = None
         self.error_operacion = False
+        self.preparaciones_rechazadas: dict[str, str] = {}
+        self.claves_preparacion: dict[str, str] = {}
         self.aviso_diagnostico = False
         self.importes_confirmados: set[int] = set()
 
@@ -425,6 +427,12 @@ class ComercialTools:
                     body["mensajeId"] = self.inbound_message_id
                     if self.cobros_generales:
                         body["dispatchId"] = self.dispatch_id
+                if action == "preparar":
+                    clave = json.dumps({k: v for k, v in body.items() if k != "requestKey"}, sort_keys=True)
+                    if clave in self.preparaciones_rechazadas:
+                        return {"ok": False, "error": self.preparaciones_rechazadas[clave],
+                                "instruccion": "La misma preparación ya fue rechazada. Corrige los datos o explica que no quedó registrada."}
+                    body["requestKey"] = self.claves_preparacion.setdefault(clave, key)
                 response = await self.crm._request("POST", "/api/bot/comercial", json=body)
             payload = presentacion_mxn(response.json())
             codigo = (payload.get('error') or {}).get('code') if isinstance(payload.get('error'), dict) else None
@@ -432,6 +440,12 @@ class ComercialTools:
                          'version_desactualizada', 'mensaje_origen_invalido', 'mensaje_origen_reutilizado',
                          'nueva_intencion_no_acreditada', 'seleccionar_negociacion',
                          'evidencia_aceptacion_invalida', 'intencion_aceptacion_no_acreditada', 'cotizacion_no_solicitada'}
+            if name == "comercial_preparar" and response.status_code == 422:
+                self.preparaciones_rechazadas[clave] = codigo or "crm_error"
+                conocidos.update({"invalid_body", "falta_mensaje_origen", "falta_solicitud_comercial",
+                                  "mensaje_anterior_a_version", "cambio_alcance_no_acreditado",
+                                  "producto_no_disponible", "extra_incompatible", "alcance_o_periodo_no_acreditado",
+                                  "prestacion_ya_incluida"})
             referencia = payload.get('cotizacionId') or args.get('cotizacionId')
             version = payload.get('version', args.get('version'))
             permiso = payload.get('consentimiento')
@@ -441,8 +455,10 @@ class ComercialTools:
                     and permiso.get('registrado') is True and payload.get('diagnosticoInc01') is not True
                     and payload.get('cotizacionId') == args.get('cotizacionId')
                     and payload.get('version') == args.get('version'))
+            traza_crm = response.headers.get("X-Comercial-Trace-Id", "")
             registrar_llm('comercial_resultado', herramienta=name, http=response.status_code,
                           codigo=codigo if codigo in conocidos else None,
+                          traza_crm=traza_crm if re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", traza_crm) else None,
                           cotizacion_id=referencia if isinstance(referencia, str) and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', referencia) else None,
                           version=version if type(version) is int else None,
                           permiso_solicitado=args.get('avisar') is True if name == 'comercial_solicitar_aprobacion' else None,
@@ -462,7 +478,7 @@ class ComercialTools:
             if not 200 <= response.status_code < 300:
                 if self.cobros_generales and codigo in {'seleccionar_negociacion', 'intencion_aceptacion_no_acreditada', 'version_desactualizada'}:
                     self.referencia_por_aclarar = True
-                return {"ok": False, "error": payload.get("error", {}).get("code", "crm_error")}
+                return {"ok": False, "error": codigo or "crm_error"}
             if name in {'comercial_preparar','comercial_solicitar_aprobacion'}:
                 if not payload.get('cotizacionId') or not isinstance(payload.get('version'),int) or not payload.get('estado') or not isinstance(payload.get('consentimiento'),dict):
                     return {'ok':False,'error':'registro_no_confirmado'}

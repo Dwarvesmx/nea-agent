@@ -11,6 +11,11 @@ Gotchas del brief que se honran aquí:
 """
 from __future__ import annotations
 
+from app.consumo import ConsumoBloqueado, consumo_actual, registrar, reservar, tokens_estimados
+from io import BytesIO
+from math import ceil
+import wave
+
 import asyncio
 import base64
 import json
@@ -100,6 +105,18 @@ def _formato_de_audio(mime: str) -> str:
     return _FORMATOS.get((mime or "").split(";")[0].strip().lower(), "ogg")
 
 
+def _segundos_audio(data: bytes, mime: str) -> int:
+    if not consumo_actual.get():
+        return 1
+    if _formato_de_audio(mime) != "wav":
+        raise ConsumoBloqueado("transcripcion_segundos:duracion_sin_verificar")
+    try:
+        with wave.open(BytesIO(data), "rb") as audio:
+            return ceil(audio.getnframes() / audio.getframerate())
+    except (EOFError, wave.Error, ZeroDivisionError) as exc:
+        raise ConsumoBloqueado("transcripcion_segundos:duracion_sin_verificar") from exc
+
+
 # Segundos por intento, el default de LLM_TIMEOUT_SECONDS (ver config.py).
 DEFAULT_TIMEOUT = 45.0
 
@@ -181,6 +198,7 @@ class OpenAiLlm:
         last_error: Exception | None = None
         content_type = (mime or "audio/ogg").split(";")[0].strip()
         for attempt in range(2):
+            operacion = await reservar("transcripcion_segundos", _segundos_audio(data, mime))
             try:
                 resp = await self._client.audio.transcriptions.create(
                     model=self._transcribe_model,
@@ -188,6 +206,7 @@ class OpenAiLlm:
                     language="es",
                 )
                 text = (getattr(resp, "text", None) or "").strip()
+                await registrar(operacion, getattr(resp, "usage", None))
                 if text:
                     return text
                 last_error = ValueError("transcripción vacía")
@@ -213,6 +232,7 @@ class OpenAiLlm:
         last_error: Exception | None = None
 
         for attempt in range(2):
+            operacion = await reservar("transcripcion_segundos", _segundos_audio(data, mime))
             try:
                 resp = await self._client.chat.completions.create(
                     model=self._transcribe_model,
@@ -238,6 +258,7 @@ class OpenAiLlm:
                     ],
                 )
                 text = (resp.choices[0].message.content or "").strip()
+                await registrar(operacion, getattr(resp, "usage", None))
                 if text:
                     return text
                 last_error = ValueError("transcripción vacía")
@@ -303,6 +324,8 @@ class OpenAiLlm:
     ) -> LlmReply:
         correlation_id = str(uuid4())
         for attempt in range(self.RETRIES + 1):
+            salida = self._extras().get("max_tokens") or 1024
+            operacion = await reservar("tokens", tokens_estimados(messages, tools, salida)) if consumo_actual.get() else None
             inicio = monotonic()
             status = None
             modelo_respuesta = None
@@ -317,6 +340,8 @@ class OpenAiLlm:
                     kwargs["tools"] = tools
                     kwargs["tool_choice"] = "auto"
                 extra = self._extras()
+                if operacion:
+                    extra["max_tokens"] = salida
                 if extra:
                     kwargs["extra_body"] = extra
                 raw = await self._client.chat.completions.with_raw_response.create(
@@ -330,6 +355,7 @@ class OpenAiLlm:
                 status = raw.status_code
                 resp = raw.parse()
                 u = getattr(resp, "usage", None)
+                await registrar(operacion, u)
                 if u is not None:
                     det = getattr(u, "prompt_tokens_details", None)
                     self.usage["llamadas"] += 1

@@ -8,6 +8,76 @@ from app.profile import BusinessProfile
 from app.prompt import build_system_prompt
 
 
+async def test_preparacion_422_repetida_termina_con_respuesta_verificada(respx_mock):
+    from app.turn import _tool_loop
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    respx_mock.get("http://crm.test/api/bot/comercial").respond(200, json={"cotizaciones": []})
+    preparar = respx_mock.post("http://crm.test/api/bot/comercial").respond(
+        422, json={"error": {"code": "invalid_body"}}
+    )
+
+    class Llm:
+        calls = 0
+
+        async def complete(self, messages, tools):
+            self.calls += 1
+            if self.calls in {6, 8}:
+                return SimpleNamespace(content="Puedo organizar el catálogo por tipo de producto.", tool_calls=[])
+            return SimpleNamespace(content=None, tool_calls=[SimpleNamespace(
+                id=f"call-{self.calls}", name="comercial_preparar", arguments={"conceptos": []}
+            )])
+
+    ctx = SimpleNamespace(crm=crm, llm=Llm(), agenda_enabled=False)
+    runtime = ToolRuntime(ctx, Conversation(1, "fixture"), "trusted", tz=ZoneInfo("UTC"),
+                          dispatch_id="d", comercial_inbound_id="m", comercial_enabled=True,
+                          comercial_inbound_text="Sí, por favor")
+    result = await _tool_loop(ctx, [], runtime)
+    assert preparar.call_count == 1 and ctx.llm.calls == 8
+    assert "organizar el catálogo" in result and "no quedó confirmado" in result
+    await crm.aclose()
+
+
+async def test_preparacion_reintentada_conserva_clave(respx_mock):
+    import json
+    from app.comercial_v1 import ComercialTools
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    preparar = respx_mock.post("http://crm.test/api/bot/comercial").mock(side_effect=[
+        httpx.Response(503, json={}),
+        httpx.Response(422, json={"error": {"code": "invalid_body"}}),
+    ])
+    tools = ComercialTools(crm, "conv", "despacho", "mensaje", enabled=True)
+    solicitud = {"conceptos": []}
+    await tools.execute("comercial_preparar", solicitud, "primera")
+    await tools.execute("comercial_preparar", solicitud, "segunda")
+    assert preparar.call_count == 2
+    assert json.loads(preparar.calls[0].request.content) == json.loads(preparar.calls[1].request.content)
+    await crm.aclose()
+
+
+async def test_documento_sin_peticion_no_puede_ordenar_cotizacion(respx_mock):
+    from app.turn import _tool_loop
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    respx_mock.get("http://crm.test/api/bot/comercial").respond(200, json={"cotizaciones": []})
+    preparar = respx_mock.post("http://crm.test/api/bot/comercial")
+
+    class Llm:
+        async def complete(self, messages, tools):
+            assert {t["function"]["name"] for t in tools} == {"comercial_catalogo"}
+            if not any(m["role"] == "tool" for m in messages):
+                return SimpleNamespace(content=None, tool_calls=[SimpleNamespace(
+                    id="inyeccion", name="comercial_preparar", arguments={"conceptos": []}
+                )])
+            return SimpleNamespace(content="Leí el archivo. ¿Qué información quieres revisar?", tool_calls=[])
+
+    ctx = SimpleNamespace(crm=crm, llm=Llm(), agenda_enabled=False)
+    runtime = ToolRuntime(ctx, Conversation(1, "fixture"), "trusted", tz=ZoneInfo("UTC"),
+                          dispatch_id="d", comercial_inbound_id="m", comercial_enabled=True,
+                          adjunto_sin_peticion=True)
+    assert "revisar" in await _tool_loop(ctx, [], runtime)
+    assert not preparar.called
+    await crm.aclose()
+
+
 async def test_consulta_comercial_no_envia_solo_emoji_tras_reparaciones(respx_mock):
     from app.turn import _tool_loop
     crm = CrmClient("http://crm.test", "synthetic-commercial-key")
@@ -91,6 +161,18 @@ def test_continuidad_comercial_no_inventa_aceptacion_o_enlace():
     otro = build_system_prompt(profile=BusinessProfile(), context=None,
         conv=Conversation(1, "fixture"), comercial=False)
     assert "ORQUESTACIÓN COMERCIAL" not in otro
+
+
+def test_perfil_comercial_conserva_voz_y_da_precedencia_a_asesoria():
+    perfil = BusinessProfile(instructions="Deriva siempre a una persona después de ofrecer el catálogo.",
+                             tone="Español mexicano cercano")
+    prompt = build_system_prompt(profile=perfil, context=None, conv=Conversation(1, "fixture"),
+                                 agenda=False, comercial=True)
+    assert "Español mexicano cercano" in prompt
+    assert "las pautas de asesoría" in prompt.lower()
+    assert "guiones antiguos de venta" in prompt
+    assert "si pide una cita, coordínala con una persona" in prompt.lower()
+    assert "si la persona lo solicita expresamente" in prompt
 
 
 async def test_clip_fuera_del_piloto_no_inventa_tramite_administrativo(respx_mock):

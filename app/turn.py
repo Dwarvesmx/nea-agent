@@ -22,6 +22,7 @@ from app import media
 from app.comercial_v1 import NAMES as COMERCIAL_TOOLS
 from app.agenda import agenda_vigente
 from app.config import canonical_identity
+from app.consumo import Consumo, ConsumoBloqueado, consumo_actual
 from app.crm import CrmConflict, CrmError, CrmUnreachable
 from app.formato import a_whatsapp
 from app.hostility import ALERT as HOSTILITY_ALERT, hostile_streak
@@ -191,7 +192,10 @@ async def handle_flush(
     """
     turno = _Turno(crm_conversation_id=crm_conversation_id or None, dispatch_id=dispatch_id,
                    atencion_comercial_general=atencion_comercial_general)
+    cuenta = consumo_actual.set(None)
     try:
+        if dispatch_id:
+            consumo_actual.set(Consumo.del_turno(ctx, canonical_identity(identity), crm_conversation_id))
         async with conversation_lock(ctx, identity):
             await run_turn(ctx, identity, items, turno)
     except Exception:
@@ -203,6 +207,8 @@ async def handle_flush(
             ", ".join(_marcas(items)) or "ninguno",
         )
         await _handoff_de_emergencia(ctx, identity, turno)
+    finally:
+        consumo_actual.reset(cuenta)
 
 
 async def _handoff_de_emergencia(ctx: AppContext, identity: str, turno: _Turno) -> None:
@@ -360,6 +366,7 @@ async def run_turn(
     parts: list[str] = []
     image_uris: list[str] = []
     comprobantes: list[str] = []
+    adjuntos_zernio = 0
     for m in inbound:
         if turno.dispatch_id and m.comprobante_zernio and m.wa_message_id and m.type in ('image', 'document') and m.media_mime in {
             'application/pdf', 'image/png', 'image/jpeg', 'image/webp',
@@ -367,16 +374,24 @@ async def run_turn(
             comprobantes.append(m.wa_message_id)
             parts.append('[Adjunto recibido]')
             continue
-        if m.text:
+        local = bool(m.media_id and m.media_id.startswith("zernio."))
+        if m.text and not local:
             parts.append(m.text)
             continue
         if m.type in ("text", "button", "interactive"):
             continue  # texto vacío raro: nada que procesar
+        if local:
+            adjuntos_zernio += 1
+            if adjuntos_zernio > 3:
+                if adjuntos_zernio == 4:
+                    parts.append("[Hay más archivos que los que puedo leer en este turno. Pide que los envíen en otro mensaje.]")
+                continue
         part = await media.describe_item(ctx, m)
         if part.text:
             parts.append(part.text)
         if part.image_data_uri:
             image_uris.append(part.image_data_uri)
+        image_uris.extend(part.scan_pages)
     if not parts and not image_uris:
         logger.info("turno %s: nada procesable en la ráfaga — silencio", identity)
         return
@@ -482,6 +497,7 @@ async def run_turn(
         comercial_enabled=comercial_disponible,
         comercial_inbound_text=inbound[-1].text if inbound else None,
         comercial_comprobantes=tuple(comprobantes),
+        adjunto_sin_peticion=bool(adjuntos_zernio and not any((m.text or "").strip() for m in inbound)),
     )
     try:
         final_text = None
@@ -490,13 +506,19 @@ async def run_turn(
             final_text = await runtime.ofrecer_demo_explicita(inbound[0].text or "")
         if final_text is None:
             final_text = await _tool_loop(ctx, messages, runtime)
+    except ConsumoBloqueado:
+        runtime.handoff_reason = runtime.handoff_reason or "error"
+        final_text = "Alcancé el límite de atención de este periodo. Una persona del equipo puede continuar contigo por aquí."
     except LlmExhausted as exc:
         registrar_llm("llm_solicita_pausa", correlation_id=exc.correlation_id, motivo="llm_exhausted")
-        await _safe_handoff(ctx, str(crm_conv_id), "error", turno, llm_error=exc)
-        await ctx.store.update_conversation(
-            conv.id, phase="cerrada", followup_due_at=None
-        )
-        return
+        if not runtime.comercial_tools():
+            await _safe_handoff(ctx, str(crm_conv_id), "error", turno, llm_error=exc)
+            await ctx.store.update_conversation(
+                conv.id, phase="cerrada", followup_due_at=None
+            )
+            return
+        runtime.handoff_reason = runtime.handoff_reason or "error"
+        final_text = await runtime.comercial_respuesta(None) or "Recibí tu mensaje. Por el momento no pude responder a tu solicitud."
 
     # Última red antes de enviar: el modelo repitió un mensaje que el lead ya
     # tiene, o escribió una nota para sí mismo. Se le pide UNA vez más; si
@@ -510,15 +532,24 @@ async def run_turn(
         llm_error = None
         try:
             final_text = await _tool_loop(ctx, messages, runtime)
+        except ConsumoBloqueado:
+            runtime.handoff_reason = runtime.handoff_reason or "error"
+            final_text = "Alcancé el límite de atención de este periodo. Una persona del equipo puede continuar contigo por aquí."
         except LlmExhausted as exc:
             llm_error = exc
             registrar_llm("llm_solicita_pausa", correlation_id=exc.correlation_id, motivo="llm_exhausted")
             final_text = None
         if final_text is None or _respuesta_invalida(final_text, previos):
-            logger.error("turno %s: la segunda respuesta tampoco sirve — silencio + handoff error", identity)
-            await _safe_handoff(ctx, str(crm_conv_id), "error", turno, llm_error=llm_error)
-            await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
-            return
+            if not runtime.comercial_tools():
+                logger.error("turno %s: la segunda respuesta tampoco sirve — silencio + handoff error", identity)
+                await _safe_handoff(ctx, str(crm_conv_id), "error", turno, llm_error=llm_error)
+                await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
+                return
+            runtime.handoff_reason = runtime.handoff_reason or "error"
+            final_text = await runtime.comercial_respuesta(None)
+    if (runtime.comercial_tools() and not runtime.comercial_oferta_externa
+            and not runtime.routed_out and not (final_text or "").strip()):
+        final_text = "Recibí tu mensaje. Por el momento no pude responder a tu solicitud."
 
     # Backstop determinista: al tercer strike el handoff SUCEDE, lo haya
     # llamado el modelo o no (la regla de negocio no depende de su humor).
@@ -536,6 +567,10 @@ async def run_turn(
         sent = await _send(ctx, conv.id, str(crm_conv_id), final_text, handoff_reason=runtime.handoff_reason, turno=turno)
         if sent:
             await ctx.store.add_message(conv.id, "assistant", final_text)
+    if runtime.comercial_tools():
+        registrar_llm("turno_comercial_salida", turno_hash=runtime.comercial_turno_hash(),
+                      envio_externo=runtime.comercial_oferta_externa,
+                      texto_disponible=bool(final_text and final_text.strip()), aceptado_crm=sent)
 
     # El handoff se ejecuta DESPUÉS de la despedida (si no, el CRM la rechaza
     # con 409 ai_paused).
@@ -770,12 +805,14 @@ async def _tool_loop(
     if continuidad is not None:
         return continuidad
     reparaciones_comerciales = 0
+    candidato_comercial = None
     rondas = MAX_TOOL_ROUNDS + 3 if runtime.comercial_tools() else MAX_TOOL_ROUNDS
     for _ in range(rondas):
         try:
-            reply = await ctx.llm.complete(
-                messages,
-                tools=solo_encendidas(
+            if runtime.adjunto_sin_peticion:
+                disponibles = [t for t in runtime.comercial_tools() if t["function"]["name"] == "comercial_catalogo"]
+            else:
+                disponibles = solo_encendidas(
                     con_mover_etapa(
                         tool_schemas(
                             ctx.agenda_enabled,
@@ -785,8 +822,8 @@ async def _tool_loop(
                         getattr(runtime, "etapas", []),
                     ),
                     getattr(runtime, "_profile", None),
-                ) + runtime.demo_tools() + runtime.comercial_tools(),
-            )
+                ) + runtime.demo_tools() + runtime.comercial_tools()
+            reply = await ctx.llm.complete(messages, tools=disponibles)
         except LlmExhausted:
             recuperacion=runtime.comercial_recuperacion()
             if recuperacion is None:
@@ -799,6 +836,8 @@ async def _tool_loop(
         if not reply.tool_calls:
             observaciones=runtime.comercial_observaciones(reply.content)
             if observaciones and reparaciones_comerciales < 2:
+                if reply.content and _respuesta_invalida(reply.content, []) is None:
+                    candidato_comercial = reply.content
                 reparaciones_comerciales+=1
                 messages.append({"role":"assistant","content":reply.content})
                 messages.append({"role":"system","content":"Reformula tu respuesta sin repetir operaciones ya confirmadas. Conserva la explicación útil y responde las preguntas del cliente. Correcciones obligatorias: "+" ".join(observaciones)})
@@ -835,7 +874,9 @@ async def _tool_loop(
             }
         )
         for tc in reply.tool_calls:
-            if tc.name in COMERCIAL_TOOLS:
+            if runtime.adjunto_sin_peticion and tc.name != "comercial_catalogo":
+                result = {"ok": False, "error": "confirma_peticion_en_texto"}
+            elif tc.name in COMERCIAL_TOOLS:
                 result = await runtime.execute_comercial(tc.name, tc.arguments, tc.id)
                 if runtime.comercial_oferta_externa:
                     return None
@@ -850,6 +891,15 @@ async def _tool_loop(
                     "content": json.dumps(result, ensure_ascii=False, default=str),
                 }
             )
+    registrar_llm("turno_limite_herramientas", comercial=bool(runtime.comercial_tools()),
+                  tenia_texto=bool(candidato_comercial), turno_hash=runtime.comercial_turno_hash())
+    if runtime.comercial_tools():
+        # El último texto puede haber pedido una reparación que ya no cabe en
+        # el turno. Pasa por la verificación de recibos antes de poder salir.
+        resultado = await runtime.comercial_respuesta(candidato_comercial)
+        if resultado and any(c.isalnum() for c in resultado):
+            return resultado.strip()
+        return "No pude completar la solicitud en este momento. Puedo seguir ayudándote por aquí."
     logger.warning("turno: demasiadas rondas de herramientas — corto sin texto")
     return None
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import re
+from hashlib import sha256
 from unicodedata import normalize
 from datetime import date, datetime, timezone
 from typing import Any
@@ -28,6 +29,7 @@ from app.crm import (
     SlotTaken,
 )
 from app.comercial_v1 import ComercialTools
+from app.consumo import ConsumoBloqueado, reservar
 from app.dias import nombra_un_dia
 from app.profile import BusinessProfile
 from app.state import AppContext, Conversation, OfferedSlot
@@ -481,9 +483,11 @@ class ToolRuntime:
         comercial_enabled: bool = False,
         comercial_inbound_text: str | None = None,
         comercial_comprobantes: tuple[str, ...] = (),
+        adjunto_sin_peticion: bool = False,
     ) -> None:
         self._ctx = ctx
         self._dispatch_id = dispatch_id
+        self.adjunto_sin_peticion = adjunto_sin_peticion
         self.demo_offer: str | None = None
         # 038 — A qué etapas puede mover al lead (`lead.nextStages`).
         self.etapas: list[str] = list(etapas or [])
@@ -510,6 +514,9 @@ class ToolRuntime:
 
     def comercial_tools(self) -> list[dict[str, Any]]:
         return self._comercial.schemas()
+
+    def comercial_turno_hash(self) -> str:
+        return sha256((self._dispatch_id or "").encode()).hexdigest()
 
     @property
     def comercial_oferta_externa(self) -> bool:
@@ -583,6 +590,11 @@ class ToolRuntime:
                 sector = args.get("sector")
                 if not self.demo_tools() or (sector is not None and (not isinstance(sector, str) or not sector.strip() or len(sector) > 128)):
                     return {"status": "unavailable"}
+                if sector is not None:
+                    try:
+                        await reservar("demostraciones")
+                    except ConsumoBloqueado:
+                        return {"status": "unavailable", "message": "El cupo de demostraciones del periodo está agotado. Puedes pedir una revisión con el equipo."}
                 result = await self._ctx.crm.offer_demo(self._crm_conv_id, self._dispatch_id, sector)
                 if result.get("status") == "offered" and isinstance(result.get("message"), str):
                     self.demo_offer = result["message"]
