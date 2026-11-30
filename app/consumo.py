@@ -66,11 +66,13 @@ class Consumo:
         org = (ctx.organizacion or ("", ""))[0] or ctx.settings.crm_organization or "instancia"
         return cls(ctx.store.pool, org, _huella(identidad), _huella(hilo or identidad), Politica.parse(crudo))
 
-    async def reservar(self, recurso: str, unidades: int) -> UUID:
-        operacion = uuid4()
+    async def reservar(self, recurso: str, unidades: int, *, operacion: UUID | None = None, limite_organizacion: int | None = None) -> UUID:
+        operacion = operacion or uuid4()
         tarifa = self.politica.costo_por_unidad.get(recurso)
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('nea-consumo:' || $1, 0))", self.organizacion)
+            if limite_organizacion is not None and await conn.fetchval("SELECT 1 FROM consumo_comercial WHERE id=$1", operacion):
+                raise ConsumoBloqueado("sintesis:ya_reservada")
             totales = await conn.fetchrow(
                 """
                 SELECT coalesce(sum(unidades),0) AS organizacion,
@@ -81,7 +83,10 @@ class Consumo:
                 """,
                 self.organizacion, recurso, self.contacto, self.conversacion, self.politica.horas,
             )
-            motivo = next((a for a in AMBITOS if totales[a] + unidades > self.politica.limites[a][recurso]), None)
+            if limite_organizacion is not None:
+                motivo = "organizacion" if totales["organizacion"] + unidades > limite_organizacion else None
+            else:
+                motivo = next((a for a in AMBITOS if totales[a] + unidades > self.politica.limites[a][recurso]), None)
             await conn.execute(
                 """
                 INSERT INTO consumo_comercial
@@ -94,6 +99,13 @@ class Consumo:
         if motivo:
             raise ConsumoBloqueado(f"{recurso}:{motivo}")
         return operacion
+
+    async def medir_sintesis(self, recurso: str, unidades: int) -> None:
+        await self.pool.execute(
+            """INSERT INTO consumo_comercial (id,organizacion,contacto,conversacion,recurso,unidades,admitido)
+            VALUES ($1,$2,$3,$4,$5,$6,true)""",
+            uuid4(), self.organizacion, self.contacto, self.conversacion, recurso, unidades,
+        )
 
 
 consumo_actual: ContextVar[Consumo | None] = ContextVar("consumo_actual", default=None)

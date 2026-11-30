@@ -183,6 +183,7 @@ class Settings(BaseSettings):
     allowed_wa_ids: str = ""
     # CSV de líneas de prueba para /reset. Vacía = comando deshabilitado.
     tester_wa_ids: str = ""
+    nea_voz_allowed_wa_ids: str = ""
     followup_hours: float = 4.0
     # Candado de cierre (app/stall.py): cuándo Nea se despide de una
     # conversación que no va a ningún lado y cuánto calla después. Los
@@ -328,3 +329,8 @@ class Settings(BaseSettings):
     def tester_identities(self) -> frozenset[str]:
         """Quién puede correr /reset. Vacía = comando apagado."""
         return self._identities(self.tester_wa_ids)
+
+    @property
+    def voz_identities(self) -> frozenset[str]:
+        """Remitentes del piloto de síntesis. Una lista vacía deniega la voz."""
+        return self._identities(self.nea_voz_allowed_wa_ids)

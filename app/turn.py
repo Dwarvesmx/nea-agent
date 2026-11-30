@@ -19,6 +19,8 @@ from typing import Any, AsyncIterator
 from zoneinfo import ZoneInfo
 
 from app import media
+from app import voz
+from base64 import b64encode
 from app.comercial_v1 import NAMES as COMERCIAL_TOOLS
 from app.agenda import agenda_vigente
 from app.config import canonical_identity
@@ -564,7 +566,11 @@ async def run_turn(
     if final_text and final_text.strip():
         final_text = runtime.demo_offer or a_whatsapp(runtime.finalize_reply(final_text.strip()))
     if final_text and final_text.strip():
-        sent = await _send(ctx, conv.id, str(crm_conv_id), final_text, handoff_reason=runtime.handoff_reason, turno=turno)
+        quiere_voz = (identidad in settings.voz_identities and not prueba and not comprobantes and not runtime.demo_offer and not runtime.routed_out
+                      and not runtime.booked and runtime.comercial_ultimo_resultado is None
+                      and voz.prefiere_voz(user_text, any(m.type == "audio" for m in inbound)))
+        sent = await _send(ctx, conv.id, str(crm_conv_id), final_text, handoff_reason=runtime.handoff_reason, turno=turno,
+                           quiere_voz=quiere_voz)
         if sent:
             await ctx.store.add_message(conv.id, "assistant", final_text)
     if runtime.comercial_tools():
@@ -907,7 +913,7 @@ async def _tool_loop(
 SEND_ATTEMPTS = 4  # backoff 1 s, 2 s, 4 s entre intentos (~7 s en el turno)
 
 
-async def _send(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str, *, handoff_reason: str | None = None, turno: _Turno | None = None) -> bool:
+async def _send(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str, *, handoff_reason: str | None = None, turno: _Turno | None = None, quiere_voz: bool = False) -> bool:
     """Envía vía el CRM. Si el turno agota sus reintentos, la respuesta NO se
     descarta: se encola en pending_send y el SenderWorker la reintenta con
     backoff hasta entregar o agotar 24 h (incidente 2026-08-03)."""
@@ -930,10 +936,11 @@ async def _send(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str, *, h
             utcnow() + timedelta(minutes=2),
             handoff_reason=handoff_reason or "",
         )
+    nota = await voz.sintetizar(text, dispatch_id) if durable and dispatch_id and quiere_voz and not handoff_reason else None
     for attempt in range(SEND_ATTEMPTS):
         try:
             if response_id:
-                result = await ctx.crm.send_message(crm_conv_id, text, response_id=response_id, **({"dispatch_id": dispatch_id} if dispatch_id else {}), **({"handoff_reason": handoff_reason} if handoff_reason else {}))
+                result = await ctx.crm.send_message(crm_conv_id, text, response_id=response_id, **({"dispatch_id": dispatch_id} if dispatch_id else {}), **({"handoff_reason": handoff_reason} if handoff_reason else {}), **({"nota_ogg": b64encode(nota).decode("ascii")} if nota else {}))
                 if turno is not None and handoff_reason and isinstance(result, dict):
                     turno.handoff_managed = result.get("handoffManaged") is True
             else:

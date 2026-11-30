@@ -294,11 +294,11 @@ class CrmClient:
         data = resp.json()
         return [item for item in data.get("chunks", [])[:6] if isinstance(item, dict) and isinstance(item.get("text"), str)]
 
-    async def send_message(self, conversation_id: str, text: str, *, dispatch_id: str = "", response_id: str = "", handoff_reason: str = "") -> dict[str, Any]:
+    async def send_message(self, conversation_id: str, text: str, *, dispatch_id: str = "", response_id: str = "", handoff_reason: str = "", nota_ogg: str = "") -> dict[str, Any]:
         resp = await self._request(
             "POST",
             "/api/bot/messages",
-            json={"conversationId": conversation_id, "text": text, **({"dispatchId": dispatch_id} if dispatch_id else {}), **({"responseId": response_id} if response_id else {}), **({"handoffReason": canonical_handoff_reason(handoff_reason)} if handoff_reason else {})},
+            json={"conversationId": conversation_id, "text": text, **({"dispatchId": dispatch_id} if dispatch_id else {}), **({"responseId": response_id} if response_id else {}), **({"handoffReason": canonical_handoff_reason(handoff_reason)} if handoff_reason else {}), **({"notaOgg": nota_ogg} if nota_ogg else {})},
         )
         if resp.status_code == 409:
             raise CrmConflict(_conflict_code(resp))
@@ -517,17 +517,18 @@ class CrmClient:
 
         Devuelve (bytes, mime). Timeout amplio: los adjuntos pueden pesar.
         """
-        limit = 16 * 1024 * 1024
         try:
             async with self._http.stream("GET", f"{self.media_path}{media_id}", timeout=30.0) as resp:
                 if resp.status_code != 200:
                     raise CrmError(f"media devolvió {resp.status_code}")
+                mime = resp.headers.get("content-type") or "application/octet-stream"
+                limit = (20 if media_id.startswith("zernio.") and mime.split(";")[0] == "application/pdf" else 16) * 1024 * 1024
                 data = bytearray()
                 async for chunk in resp.aiter_bytes():
                     if len(data) + len(chunk) > limit:
-                        raise CrmError("media exceeds 16 MB")
+                        raise CrmError("media excede el límite de descarga")
                     data.extend(chunk)
-                return bytes(data), resp.headers.get("content-type") or "application/octet-stream"
+                return bytes(data), mime
         except httpx.HTTPError as exc:
             raise CrmUnreachable("error de red descargando media") from exc
 

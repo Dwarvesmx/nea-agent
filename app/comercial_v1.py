@@ -105,8 +105,13 @@ class ComercialTools:
             messages.append({"role":"system","content":"No se pudo comprobar el estado comercial. No afirmes operaciones ni crees una propuesta para resolver un error."})
             return None
         datos = result.get('data') or {}
-        if self.inbound_text == '[Adjunto no disponible]':
-            return 'No pude abrir el archivo. Si es tu comprobante, reenvíamelo como imagen legible o PDF.'
+        adjunto = re.match(r'^\[Adjunto supera el límite de (\d{1,2}) MiB\](?:\n|$)', self.inbound_text or "")
+        if adjunto:
+            return f'El archivo supera el límite de {adjunto[1]} MiB. Envíame una copia más ligera o comparte las páginas que quieres revisar.'
+        if (self.inbound_text or "").startswith("[Formato de adjunto no admitido]"):
+            return "El formato de ese archivo no es compatible. Puedes enviarlo como JPG, PNG, PDF, DOCX, XLSX, CSV o TXT."
+        if (self.inbound_text or "").startswith("[Adjunto no disponible]"):
+            return 'No pude descargar el archivo. Puedes volver a adjuntarlo o compartir aquí la información que quieres revisar.'
         if self.comprobantes:
             pedidos = [p for p in datos.get('pedidos', []) if (p.get('opcionesPago') or {}).get('speiRegistrado')]
             if self.cobros_generales:

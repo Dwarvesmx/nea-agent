@@ -31,6 +31,9 @@ logger = logging.getLogger("nea.media")
 
 MAX_MEDIA_BYTES = 16 * 1024 * 1024  # límite de adjuntos de la Cloud API
 MAX_IMAGE_BYTES = 6 * 1024 * 1024  # tope razonable para visión
+MAX_PDF_BYTES = 20 * 1024 * 1024
+MAX_OFFICE_BYTES = 10 * 1024 * 1024
+MAX_ZERNIO_AUDIO_SECONDS = 180
 PDF_MAX_PAGES = 10
 PDF_MAX_CHARS = 8000
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -88,7 +91,10 @@ async def _audio(ctx: AppContext, msg: InboundMessage) -> MediaPart:
     if msg.media_id.startswith("zernio."):
         if mime_clean != "audio/ogg" or not data.startswith(b"OggS") or b"OpusHead" not in data[:64]:
             return _honest_failure(msg)
-        data = await convertir_nota_zernio(data)
+        try:
+            data = await convertir_nota_zernio(data)
+        except AudioDemasiadoLargo:
+            return MediaPart(text="[La nota rebasa el límite de 180 segundos. Pide que la divida en notas más cortas o comparta lo esencial por texto.]")
         mime_clean = "audio/wav"
     ext = _AUDIO_EXT.get(mime_clean, "ogg")
     transcript = await ctx.llm.transcribe(
@@ -98,14 +104,18 @@ async def _audio(ctx: AppContext, msg: InboundMessage) -> MediaPart:
     return MediaPart(text=f"[{kind} del lead, transcrita]: {transcript[:PDF_MAX_CHARS]}")
 
 
+class AudioDemasiadoLargo(ValueError):
+    pass
+
+
 async def convertir_nota_zernio(data: bytes) -> bytes:
-    """Normaliza Opus a WAV y rechaza notas que superen 45 segundos antes de cobrar."""
+    """Normaliza Opus a WAV con un límite independiente de la cuota acumulada."""
     tasa = 16000
     async with asyncio.timeout(8):
         async with _pdf_slots:
             process = await asyncio.create_subprocess_exec(
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe",
-                "-f", "ogg", "-i", "pipe:0", "-map", "0:a:0", "-t", "46",
+                "-f", "ogg", "-i", "pipe:0", "-map", "0:a:0", "-t", str(MAX_ZERNIO_AUDIO_SECONDS + 1),
                 "-ac", "1", "-ar", str(tasa), "-f", "s16le", "pipe:1",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
@@ -115,8 +125,10 @@ async def convertir_nota_zernio(data: bytes) -> bytes:
                 if process.returncode is None:
                     process.kill()
                     await process.wait()
-    if process.returncode != 0 or not pcm or len(pcm) > 45 * tasa * 2:
-        raise ValueError("Audio vacío, inválido o mayor a 45 segundos")
+    if process.returncode != 0 or not pcm:
+        raise ValueError("Audio vacío o inválido")
+    if len(pcm) > MAX_ZERNIO_AUDIO_SECONDS * tasa * 2:
+        raise AudioDemasiadoLargo("Audio mayor a 180 segundos")
     salida = BytesIO()
     with wave.open(salida, "wb") as audio:
         audio.setnchannels(1)
@@ -177,7 +189,7 @@ async def _pdf_scan(data: bytes) -> tuple[str, ...]:
 
 
 async def _pdf_text(data: bytes) -> str | None:
-    if len(data) > MAX_MEDIA_BYTES:
+    if len(data) > MAX_PDF_BYTES:
         return None
     # The timeout includes queueing: excess load cannot accumulate parser jobs.
     async with asyncio.timeout(6):
@@ -204,11 +216,13 @@ async def _document(ctx: AppContext, msg: InboundMessage) -> MediaPart:
     if not msg.media_id:
         return _honest_failure(msg)
     data, mime = await ctx.crm.get_media(msg.media_id)
-    if len(data) > MAX_MEDIA_BYTES:
-        return _honest_failure(msg)
     mime_clean = (mime or msg.media_mime or "").split(";")[0].strip()
+    es_pdf = mime_clean == "application/pdf" or filename.lower().endswith(".pdf")
+    limite = MAX_PDF_BYTES if es_pdf else MAX_OFFICE_BYTES
+    if len(data) > limite:
+        return MediaPart(text=f"[El documento rebasa {limite // 1048576} MiB. Pide una copia más ligera o las páginas necesarias.]")
     text: str | None = None
-    if mime_clean == "application/pdf" or filename.lower().endswith(".pdf"):
+    if es_pdf:
         text = await _pdf_text(data)
         if not (text or "").strip() and msg.media_id.startswith("zernio."):
             paginas = await _pdf_scan(data)

@@ -40,6 +40,21 @@ async def test_nota_zernio_convierte_ogg_y_conserva_transcripcion():
         assert wav.getframerate() == 16000 and wav.getnchannels() == 1
 
 
+@pytest.mark.skipif(not which("ffmpeg"), reason="El circuito de audio requiere FFmpeg")
+@pytest.mark.parametrize("duracion,admitida", [(180, True), (181, False)])
+async def test_limite_independiente_de_nota_entrante(duracion, admitida):
+    from app.media import AudioDemasiadoLargo, convertir_nota_zernio
+    ogg = run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+               "-t", str(duracion), "-c:a", "libopus", "-f", "ogg", "pipe:1"],
+              capture_output=True, check=True, timeout=8).stdout
+    if admitida:
+        with wave.open(BytesIO(await convertir_nota_zernio(ogg)), "rb") as audio:
+            assert audio.getnframes() == duracion * 16000
+    else:
+        with pytest.raises(AudioDemasiadoLargo):
+            await convertir_nota_zernio(ogg)
+
+
 @pytest.mark.skipif(not which("pdftoppm"), reason="El circuito de PDF escaneado requiere Poppler")
 async def test_pdf_sin_texto_aporta_paginas_a_vision_en_dev(monkeypatch):
     from pypdf import PdfWriter
