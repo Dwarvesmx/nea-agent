@@ -249,7 +249,7 @@ async def test_registro_opcional_y_contexto_fijado(respx_mock):
     assert not (await off.execute_comercial("comercial_catalogo",{},"call"))["ok"]
     on = ToolRuntime(ctx,conv,"trusted",tz=ZoneInfo("UTC"),dispatch_id="dispatch",
                      comercial_inbound_id="inbound",comercial_enabled=True)
-    assert len(on.comercial_tools()) == 8
+    assert "comercial_buscar_cotizaciones" in {t["function"]["name"] for t in on.comercial_tools()}
     route = respx_mock.post("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200,json={"cotizacionId":"q","version":1,"estado":"aceptada"}))
     for _ in range(2):
         assert (await on.execute_comercial("comercial_aceptar",{"cotizacionId":"q","version":1},"call"))["ok"]

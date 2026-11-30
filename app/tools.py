@@ -496,14 +496,14 @@ class ToolRuntime:
         self._conversacion_reciente = conversacion_reciente
         self._conv = conv
         self._crm_conv_id = crm_conversation_id
+        self._tz = tz or _zona_del_negocio(ctx)
         self._comercial = ComercialTools(
             ctx.crm, crm_conversation_id, dispatch_id or "", comercial_inbound_id or "",
             enabled=bool(comercial_enabled and dispatch_id and comercial_inbound_id), inbound_text=comercial_inbound_text,
-            comprobantes=comercial_comprobantes,
+            comprobantes=comercial_comprobantes, zona=self._tz,
         )
         self.comercial_ultimo_resultado: dict[str, Any] | None = None
         self._profile = profile or BusinessProfile()
-        self._tz = tz or _zona_del_negocio(ctx)
         # Efectos observables por turn.py:
         self.handoff_reason: str | None = None  # se ejecuta DESPUÉS de la despedida
         self.booked = False
