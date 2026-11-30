@@ -75,6 +75,7 @@ class ComercialTools:
         self.iniciado = False
         self.actual: dict[str, Any] | None = None
         self.referencia_aviso: tuple[str, int] | None = None
+        self.cotizacion_preparada: tuple[str, int] | None = None
         self.operacion: str | None = None
         self.error_operacion = False
         self.preparaciones_rechazadas: dict[str, str] = {}
@@ -127,7 +128,9 @@ class ComercialTools:
 
         cotizaciones = {q['id']: q for q in datos.get('cotizaciones', [])}
         texto = normalizar(self.inbound_text or '')
-        folio = re.search(r'\bfolio\s+([a-f0-9]{8})\b', texto)
+        folio = re.search(r'\bfolio\s+([a-f0-9]{6}(?:[a-f0-9]{2})?)\b', texto)
+        if folio and sum(cid.lower().startswith(folio.group(1)) for cid in cotizaciones) != 1:
+            return '¿De qué proyecto se trata? Puedes indicarme el nombre del servicio.'
         por_folio = []
         candidatos = []
         for pedido in pedidos:
@@ -142,7 +145,7 @@ class ComercialTools:
                 candidatos.append(pedido)
         if not candidatos and len(datos.get('pedidos', [])) == 1 and not datos.get('nuevoProyectoPendiente'):
             candidatos = pedidos
-        if por_folio:
+        if por_folio or folio:
             candidatos = por_folio
         if len(candidatos) != 1:
             return '¿Puedes reenviarme el comprobante con la referencia de la transferencia o el nombre del servicio en el mismo mensaje?'
@@ -179,6 +182,15 @@ class ComercialTools:
             respuesta = re.sub(r'\b(?:Vocero|Nea)\b', 'ModoNext', respuesta, flags=re.I)
             if re.search(r'\b(?:Zernio|Coolify|APIs?|webhooks?)\b|comercial_[a-z_]+', respuesta, re.I):
                 return 'Puedo ayudarte con tu contratación y revisar el estado de tu pago.'
+        if self.cotizacion_preparada and not self.respuesta_metodos:
+            folio, version = self.cotizacion_preparada
+            etiqueta = f'Folio {folio} · versión {version}'
+            if not respuesta:
+                return f'Tu cotización quedó registrada.\n\n{etiqueta}'
+            respuesta = re.sub(r'\bfolio\s*[:#]?\s*[0-9a-f]{6}(?:[0-9a-f]{2})?\b(?:\s*[·,]\s*versi[oó]n\s+\d+)?',
+                               etiqueta, respuesta, flags=re.I)
+            if etiqueta not in respuesta:
+                respuesta = f'{respuesta.rstrip()}\n\n{etiqueta}'
         return respuesta
 
     def _problema_operacion(self, text: str) -> str | None:
@@ -492,6 +504,14 @@ class ComercialTools:
                     self.aviso_diagnostico=False
                 if name == 'comercial_preparar':
                     self.referencia_aviso = (payload['cotizacionId'], payload['version'])
+                    cotizacion_id = payload['cotizacionId']
+                    if isinstance(cotizacion_id, str) and re.fullmatch(
+                        r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', cotizacion_id, re.I
+                    ):
+                        folio = payload.get('folio')
+                        if not isinstance(folio, str) or len(folio) not in {6, 8} or not cotizacion_id.lower().startswith(folio):
+                            folio = cotizacion_id[:8].lower()
+                        self.cotizacion_preparada = (folio, payload['version'])
                 self.error_operacion=False
             if name in {'comercial_catalogo','comercial_consultar_aprobacion'}:
                 self.clip_disponible = payload.get('clipDisponible') is True

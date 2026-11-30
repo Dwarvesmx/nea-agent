@@ -468,6 +468,32 @@ async def test_propuesta_personalizada_sin_producto_preserva_solicitud(respx_moc
     assert propuesta == {"conceptos":[],"pendientes":[{"descripcion":"A medida","solicitud":"Evaluar alcance"}]}
     await crm.aclose()
 
+
+async def test_folio_de_cotizacion_sale_del_registro_confirmado(respx_mock):
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    route = respx_mock.post("http://crm.test/api/bot/comercial").respond(
+        200, json={
+            "cotizacionId": "7a1b2c3d-1234-4321-8000-123456789abc",
+            "folio": "7a1b2c",
+            "version": 1,
+            "estado": "pendiente",
+            "consentimiento": {"registrado": False},
+        },
+    )
+    tools = ComercialTools(crm, "conv", "dispatch", "message", enabled=True)
+    assert await tools.finalizar("Puedo preparar la cotización.") == "Puedo preparar la cotización."
+    result = await tools.execute(
+        "comercial_preparar", {"conceptos": [{"productoId": "web", "cantidad": 1}]}, "prepare",
+    )
+    assert result["ok"]
+    assert route.call_count == 1
+    etiqueta = "Folio 7a1b2c · versión 1"
+    assert await tools.finalizar("Tu cotización está en revisión.") == f"Tu cotización está en revisión.\n\n{etiqueta}"
+    assert await tools.finalizar("Folio deadbeef · versión 3") == etiqueta
+    await crm.aclose()
+
 def test_propuesta_personalizada_pendiente_solicita_revision_interna():
     from app.comercial_v1 import ComercialTools
     t=ComercialTools(object(),'conv','d','m',enabled=True)
