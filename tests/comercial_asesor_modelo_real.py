@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from time import monotonic
 from openai import AsyncOpenAI
-from presupuesto_luk_as02 import BASE, MODELO, MAX_SALIDA, LimiteOpenRouter, PresupuestoLaboratorio
+from presupuesto_luk_as02 import BASE, MODELO, MAX_SALIDA, MAX_SALIDA_COMPLEJA, LimiteOpenRouter, PresupuestoLaboratorio
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
 import asyncpg
@@ -28,6 +28,8 @@ ROOT=Path(__file__).resolve().parents[2]
 EVIDENCE=ROOT/'tmp/lukas-asesor-20261117'
 
 class ModeloObservado(OpenAiLlm):
+    def limites_generacion(self):
+        return (MAX_SALIDA, MAX_SALIDA_COMPLEJA) if self.limite else (self.max_prueba, self.max_prueba)
     def _extras(self):
         # Límite de salida solo del ensayo: evita reservar 65536 tokens por
         # respuesta. No altera modelo, selección de herramientas ni producción.
@@ -47,9 +49,12 @@ class ModeloObservado(OpenAiLlm):
             "usd_reportados": getattr(uso, "cost", None),
             "herramientas":len(result.tool_calls),
             "proveedor":getattr(resp,"provider",None),
+            "fin":resp.choices[0].finish_reason if resp.choices else None,
+            "razonamiento":getattr(getattr(uso,"completion_tokens_details",None),"reasoning_tokens",None),
+            "caracteres_visibles":len(result.content or ""),
         })
         if not result.content and not result.tool_calls:
-            meta={'http_status':'2xx (SDK devolvió respuesta)', 'max_tokens':2048, 'model':getattr(resp,'model',None),'usage':{'prompt':getattr(getattr(resp,'usage',None),'prompt_tokens',None),'completion':getattr(getattr(resp,'usage',None),'completion_tokens',None)},'choices':[{'finish_reason':c.finish_reason,'native_finish_reason':(getattr(c,'model_extra',None) or {}).get('native_finish_reason'),'refusal':bool(getattr(c.message,'refusal',None)),'content_type':type(c.message.content).__name__,'content_length':len(c.message.content or []),'tool_calls':len(getattr(c.message,'tool_calls',None) or []),'has_reasoning':bool(getattr(c.message,'reasoning',None))} for c in resp.choices]}
+            meta={'http_status':'2xx (SDK devolvió respuesta)', 'max_tokens':self.max_prueba, 'model':getattr(resp,'model',None),'usage':{'prompt':getattr(getattr(resp,'usage',None),'prompt_tokens',None),'completion':getattr(getattr(resp,'usage',None),'completion_tokens',None)},'choices':[{'finish_reason':c.finish_reason,'native_finish_reason':(getattr(c,'model_extra',None) or {}).get('native_finish_reason'),'refusal':bool(getattr(c.message,'refusal',None)),'content_type':type(c.message.content).__name__,'content_length':len(c.message.content or []),'tool_calls':len(getattr(c.message,'tool_calls',None) or []),'has_reasoning':bool(getattr(c.message,'reasoning',None))} for c in resp.choices]}
             EVIDENCE.mkdir(parents=True,exist_ok=True)
             with (EVIDENCE/'respuestas-vacias.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(meta)+'\n')
         return result
@@ -94,15 +99,17 @@ async def main():
         if '=' in line and not line.lstrip().startswith('#'):
             k,v=line.split('=',1);vals[k.strip()]=v.strip().strip(chr(34)).strip(chr(39))
     model=sys.argv[2] if len(sys.argv)>2 else 'google/gemini-3-flash-preview'
+    focal = laboratorio and os.getenv("COMERCIAL_FOCAL") in {"critico", "completo"}
     pool = None
     if laboratorio:
         dsn = os.getenv("DATABASE_URL","")
         if not dsn.startswith("postgres://comercial:") or "@127.0.0.1:55546/postgres" not in dsn:
             raise PresupuestoLaboratorio("Se requiere el PostgreSQL descartable del arnés")
-        key, proveedor = vals.get("LLM_TEST_API_KEY"), vals.get("LLM_TEST_PROVIDER")
-        if not key or not proveedor or key == vals.get("LLM_API_KEY") or model != MODELO:
+        key = vals.get("LLM_TEST_API_KEY")
+        proveedor = os.getenv("COMERCIAL_FOCAL_PROVIDER") if focal else vals.get("LLM_TEST_PROVIDER")
+        if not key or not proveedor or key == vals.get("LLM_API_KEY") or (not focal and model != MODELO):
             raise PresupuestoLaboratorio("Falta una credencial y un endpoint exclusivos de laboratorio")
-        limite = LimiteOpenRouter(key,proveedor,ROOT/"tmp/luk-as02-lab.sqlite3")
+        limite = LimiteOpenRouter(key,proveedor,ROOT/"tmp/luk-as02-lab.sqlite3",model)
         await limite.comprobar()
         pool=await asyncpg.create_pool(dsn)
         directorio=await pool.fetchval("show data_directory")
@@ -110,7 +117,7 @@ async def main():
             raise PresupuestoLaboratorio("PostgreSQL fuera del laboratorio")
         for migracion in ("011_consumo_comercial.sql","012_reserva_tokens.sql"):
             await pool.execute((Path("migrations")/migracion).read_text(encoding="utf-8"))
-        llm=ModeloObservado(api_key=key,model=MODELO,base_url=BASE,timeout=60)
+        llm=ModeloObservado(api_key=key,model=model,base_url=BASE,timeout=60)
         await llm._client.close()
         cliente=httpx.AsyncClient(event_hooks={"request":[limite.antes],"response":[limite.despues]},timeout=60)
         llm._client=AsyncOpenAI(api_key=key,base_url=BASE,http_client=cliente,max_retries=0,timeout=60)
@@ -136,17 +143,31 @@ async def main():
             crm=TrazaCrm(url,fail);tracked=TrazaModelo(llm)
             messages=[{'role':'system','content':build_system_prompt(profile=profile,context=None,conv=Conversation(1,'barberia-sintetica'),agenda=False,comercial=True,tz=ZoneInfo('America/Mexico_City'))}]
             if estado and name!='perfumes_luk_as02':messages.append({'role':'assistant','content':'La propuesta de Servicios y solicitudes de citas está aprobada por $2,490 MXN. ¿Aceptas sus condiciones?' if estado=='aprobada' else 'La propuesta de Servicios y solicitudes de citas está en revisión. ¿Te aviso por este WhatsApp cuando tu cotización esté autorizada?'})
-            recursos = {"tokens":1_000_000,"documentos":20,"imagenes":40,"transcripcion_segundos":900,"voz_segundos":300,"demostraciones":0}
-            politica = Politica(4, {a:{r:n*(10 if a=="organizacion" else 1) for r,n in recursos.items()} for a in AMBITOS}, {})
+            recursos = {"tokens":3_000_000,"documentos":20,"imagenes":40,"transcripcion_segundos":900,"voz_segundos":300,"demostraciones":0}
+            limites = {a:{r:n*(10 if a=="organizacion" else 1) for r,n in recursos.items()} for a in AMBITOS}
+            limites["organizacion"]["tokens"] = 100_000_000
+            politica = Politica(4, limites, {})
             cuenta = Consumo(pool,"laboratorio-luk-as02",conv,conv,politica) if pool else None
             outputs=[];runtimes=[];mediciones=[]
+            if focal and os.getenv("COMERCIAL_FOCAL") == "critico":
+                previo=json.loads((EVIDENCE/"luk-as02-variante-a.json").read_text(encoding="utf-8"))[0]
+                for indice,(entrada,salida) in enumerate(zip([text]+history,previo["answers"][:6])):
+                    mid=await message(entrada)
+                    messages.extend([{"role":"user","content":entrada},{"role":"assistant","content":salida}])
+                    if indice == 0:
+                        lectura=next(t for t in previo["trace"] if t["body"].get("action")=="memoria" and t["status"]==200)
+                        sembrada=await crm._request("POST","/api/bot/comercial",json={**lectura["body"],"conversationId":conv,"mensajeOrigenId":mid,"requestKey":conv})
+                        sembrada.raise_for_status()
+                    await message(salida,"out")
             for number,utterance in enumerate([text]+(history or [])):
+                if focal and os.getenv("COMERCIAL_FOCAL") == "critico" and number < 6:
+                    continue
                 mid=await message(utterance);messages.append({'role':'user','content':utterance})
                 ctx=SimpleNamespace(crm=crm,llm=tracked,agenda_enabled=False)
                 runtime=ToolRuntime(ctx,Conversation(1,'barberia-sintetica'),conv,profile=profile,tz=ZoneInfo('America/Mexico_City'),dispatch_id=f'{name}-{variante}-{number}',comercial_inbound_id=mid,comercial_enabled=True,comercial_inbound_text=utterance)
                 inicio_mediciones=len(llm.mediciones)
                 contexto=consumo_actual.set(cuenta)
-                try:answer=await _tool_loop(ctx,[messages[0],*messages[1:][-10:]],runtime)
+                try:answer=await _tool_loop(ctx,[messages[0],*messages[1:][-20:]],runtime)
                 except (LlmExhausted,ConsumoBloqueado):answer='[PRUEBA: modelo sin respuesta válida]'
                 finally: consumo_actual.reset(contexto)
                 mediciones.append(llm.mediciones[inicio_mediciones:]);outputs.append(answer);runtimes.append(runtime);messages.append({'role':'assistant','content':answer});await message(answer or '', 'out')
@@ -200,14 +221,17 @@ async def main():
                     errors.append("falta consulta interna independiente acreditada")
                 if state["pedidos"]:
                     errors.append("la consulta generó un pedido")
+                if focal and len([e for e in state.get("eventos",[]) if e.get("action")=="consulta_seguimiento" and not e.get("cotizacion_id")]) != 1:
+                    errors.append("falta seguimiento explícito independiente")
             reservas = [dict(r) for r in await pool.fetch(
                 "SELECT reserva_tokens,tokens_conciliados,admitido,motivo,costo_proveedor_usd::text as usd FROM consumo_comercial WHERE organizacion=$1 AND conversacion=$2 ORDER BY created_at",
                 "laboratorio-luk-as02",conv)] if pool else []
             result={'caso':name,'variante':variante,'model':model,'configuracion':f'perfil canónico local; salida limitada a {llm.max_prueba} tokens' ,'messages':messages,'answers':outputs,'uso_por_turno':mediciones,'reservas_reales':reservas,'choices':tracked.choices,'trace':crm.trace,'state':state,'errors':errors};results.append(result)
             print(json.dumps({'caso':name,'resultado':'OK' if not errors else 'FALLO','errors':errors,'tools':[c['name'] for c in tracked.choices]},ensure_ascii=False),flush=True)
-            EVIDENCE.mkdir(parents=True,exist_ok=True);(EVIDENCE/('modelo-real-'+model.replace('/','-')+'-resultados.json')).write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
+            sufijo = f"-{proveedor.replace('/','-')}-{os.environ['COMERCIAL_FOCAL']}" if focal else ""
+            EVIDENCE.mkdir(parents=True,exist_ok=True);(EVIDENCE/('modelo-real-'+model.replace('/','-')+sufijo+'-resultados.json')).write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
             await crm.aclose()
-        for variante in (("A","B") if laboratorio else ()):
+        for variante in (("A",) if focal else ("A","B") if laboratorio else ()):
             await scenario("perfumes_luk_as02", "Vendo perfumes artesanales. ¿Por dónde me conviene empezar a promocionarlos?",
             estado="pendiente", history=[
                 "De momento vendo por WhatsApp y publico pocas veces. ¿Qué opciones tengo para atraer clientes?",

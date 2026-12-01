@@ -169,7 +169,9 @@ class Settings(BaseSettings):
     # llamada entera. Un turno de 53 s. El tope convertía UNA llamada lenta en
     # DOS. Se quitó el mismo día.
 
-    history_window: int = 10
+    history_window: int = Field(default=20, ge=1, le=200)
+    commercial_tool_rounds: int = Field(default=10, ge=1, le=24)
+    dispatch_turn_timeout_seconds: float = Field(default=300, ge=45, le=900)
 
     # Cada cuántos segundos, como mucho, se le vuelve a preguntar al CRM si
     # agenda (la bandera AGENDA de Vocero). Antes se preguntaba solo al

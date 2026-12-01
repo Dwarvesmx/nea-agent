@@ -109,6 +109,33 @@ def test_sin_tope_explicito_tampoco_queda_el_del_sdk():
     assert cliente.max_retries == 0
 
 
+@pytest.mark.parametrize("recupera", [True, False])
+async def test_corte_sin_texto_escala_una_vez(respx_mock, recupera):
+    url = "http://modelo.test/v1"
+    llamada = respx_mock.post(url + "/chat/completions")
+
+    def responder(peticion):
+        salida = json.loads(peticion.content)["max_tokens"]
+        util = salida == 16384 and recupera
+        return httpx.Response(200, json={"choices":[{
+            "finish_reason":"stop" if util else "length",
+            "message":{"content":"Respuesta útil." if util else None},
+        }]})
+
+    llamada.mock(side_effect=responder)
+    cliente = OpenAiLlm("k", "m", base_url=url)
+    mensajes = [{"role":"user","content":"Necesito una propuesta."}]
+    try:
+        if recupera:
+            assert (await cliente.complete(mensajes)).content == "Respuesta útil."
+        else:
+            with pytest.raises(LlmExhausted):
+                await cliente.complete(mensajes)
+        assert [json.loads(c.request.content)["max_tokens"] for c in llamada.calls] == [8192, 16384]
+    finally:
+        await cliente._client.close()
+
+
 def test_en_multiorg_el_tope_es_el_de_esta_nea():
     reg = RegistroDeOrganizaciones("http://crm", SECRETO)
     cliente = reg.llm("org_1", "uno", {"model": "a/b"}, Settings(_env_file=None, llm_timeout_seconds=9))

@@ -55,7 +55,7 @@ async def drain_one(ctx: Any) -> bool:
 
         task = asyncio.create_task(execute())
         try:
-            async with asyncio.timeout(240):
+            async with asyncio.timeout(getattr(ctx.settings, "dispatch_turn_timeout_seconds", 300)):
                 while not task.done():
                     await asyncio.wait({task}, timeout=20)
                     if not task.done():

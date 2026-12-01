@@ -9,7 +9,8 @@ import httpx
 
 BASE = "https://openrouter.ai/api/v1"
 MODELO = "z-ai/glm-5.3-flash"
-MAX_SALIDA = 1024
+MAX_SALIDA = 8192
+MAX_SALIDA_COMPLEJA = 16384
 ESCALA = 1_000_000_000
 
 
@@ -50,14 +51,15 @@ class Medidor:
 
 
 class LimiteOpenRouter:
-    def __init__(self, api_key: str, proveedor: str, archivo: Path):
+    def __init__(self, api_key: str, proveedor: str, archivo: Path, modelo: str = MODELO):
         self.proveedor = proveedor
+        self.modelo = modelo
         self.control = httpx.AsyncClient(base_url=BASE,headers={"Authorization":f"Bearer {api_key}"},timeout=12)
         self.medidor = Medidor(archivo)
 
     async def comprobar(self) -> None:
         await self.saldo()
-        doc = await self.control.get(f"/models/{MODELO}/endpoints")
+        doc = await self.control.get(f"/models/{self.modelo}/endpoints")
         doc.raise_for_status()
         endpoints = [e for e in doc.json()["data"]["endpoints"] if e.get("tag") == self.proveedor]
         if len(endpoints) != 1:
@@ -72,9 +74,9 @@ class LimiteOpenRouter:
         entrada = max(_usd(p[k]) for k in ("prompt","input_cache_read","input_cache_write") if k in p)
         salida = _usd(p["completion"])
         contexto = int(endpoint["context_length"])
-        if not 0 < contexto <= 2_000_000 or int(endpoint.get("max_completion_tokens",0)) < MAX_SALIDA:
+        if not 0 < contexto <= 2_000_000 or int(endpoint.get("max_completion_tokens",0)) < MAX_SALIDA_COMPLEJA:
             raise PresupuestoLaboratorio("El endpoint no acredita límites compatibles")
-        self.techo = entrada * contexto + salida * MAX_SALIDA
+        self.techo = entrada * contexto + salida * MAX_SALIDA_COMPLEJA
         self.ruta = {"only":[self.proveedor],"allow_fallbacks":False,"require_parameters":True,
                      "max_price":{"prompt":float(entrada*1_000_000),"completion":float(salida*1_000_000),"request":0,"image":0}}
 
@@ -91,7 +93,7 @@ class LimiteOpenRouter:
         if request.method != "POST" or str(request.url) != f"{BASE}/chat/completions":
             raise PresupuestoLaboratorio("Ruta de inferencia no prevista")
         cuerpo = json.loads(request.content)
-        if (cuerpo.get("model") != MODELO or cuerpo.get("max_tokens") != MAX_SALIDA
+        if (cuerpo.get("model") != self.modelo or cuerpo.get("max_tokens") not in {MAX_SALIDA, MAX_SALIDA_COMPLEJA}
                 or cuerpo.get("provider") != self.ruta or cuerpo.get("stream") or cuerpo.get("plugins")
                 or cuerpo.get("transforms") or cuerpo.get("models")
                 or any(isinstance(m.get("content"),list) for m in cuerpo["messages"])):

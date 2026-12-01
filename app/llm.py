@@ -20,6 +20,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from time import monotonic
@@ -123,6 +124,16 @@ DEFAULT_TIMEOUT = 45.0
 
 class OpenAiLlm:
     RETRIES = 2  # además del intento inicial
+
+    def limites_generacion(self) -> tuple[int, int]:
+        inicial = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "8192"))
+        maximo = int(os.getenv("LLM_MAX_COMPLEX_OUTPUT_TOKENS", "16384"))
+        por_modelo = json.loads(os.getenv("LLM_OUTPUT_LIMITS_BY_MODEL", "{}")).get(self._model, {})
+        inicial = int(por_modelo.get("ordinario", inicial))
+        maximo = int(por_modelo.get("complejo", maximo))
+        if not 0 < inicial <= maximo <= 2_000_000:
+            raise ValueError("Límites de generación inválidos")
+        return inicial, maximo
 
     def __init__(
         self,
@@ -323,8 +334,10 @@ class OpenAiLlm:
         tools: list[dict[str, Any]] | None = None,
     ) -> LlmReply:
         correlation_id = str(uuid4())
+        inicial, maximo = self.limites_generacion()
+        ampliado = False
         for attempt in range(self.RETRIES + 1):
-            salida = self._extras().get("max_tokens") or 1024
+            salida = maximo if ampliado else self._extras().get("max_tokens", inicial)
             operacion = None
             if consumo_actual.get():
                 legado, tokens = estimar_reserva(messages, tools, salida)
@@ -343,8 +356,7 @@ class OpenAiLlm:
                     kwargs["tools"] = tools
                     kwargs["tool_choice"] = "auto"
                 extra = self._extras()
-                if operacion:
-                    extra["max_tokens"] = salida
+                extra["max_tokens"] = salida
                 if extra:
                     kwargs["extra_body"] = extra
                 raw = await self._client.chat.completions.with_raw_response.create(
@@ -394,7 +406,8 @@ class OpenAiLlm:
                 self._quiza_por_los_extras(exc)
 
             valida = categoria == "valida"
-            agotado = not valida and attempt == self.RETRIES
+            corte_sin_respuesta = motivo_fin == "length" and not valida
+            agotado = not valida and (attempt == self.RETRIES or (corte_sin_respuesta and salida >= maximo))
             registrar_llm(
                 "llm_intento", correlation_id=correlation_id, intento=attempt + 1,
                 modelo_solicitado=_modelo_para_log(self._model), modelo_respuesta=modelo_respuesta,
@@ -407,6 +420,11 @@ class OpenAiLlm:
             if valida:
                 reply.correlation_id = correlation_id
                 return reply
+            if agotado:
+                break
+            if corte_sin_respuesta:
+                ampliado = True
+                continue
             if not agotado:
                 await asyncio.sleep(2**attempt)  # 1 s, 2 s
         raise LlmExhausted(categoria, correlation_id=correlation_id)

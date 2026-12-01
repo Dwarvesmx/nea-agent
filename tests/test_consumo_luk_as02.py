@@ -53,12 +53,16 @@ async def test_conciliacion_transicion_y_ventana(caplog):
             consumo_actual.reset(token)
 
 
-@pytest.mark.parametrize(("turnos", "admitidos"), [(10, 10), (20, 20), (40, 35)])
-async def test_ventana_con_carga_observada(turnos, admitidos):
+@pytest.mark.parametrize(("turnos", "limite", "admitidos"), [
+    (10, 1_000_000, 10), (20, 1_000_000, 20), (40, 1_000_000, 35),
+    (10, 3_000_000, 10), (20, 3_000_000, 20), (40, 3_000_000, 40),
+    (100, 3_000_000, 100), (110, 3_000_000, 105),
+])
+async def test_ventana_con_carga_observada(turnos, limite, admitidos):
     async with asyncpg.create_pool(os.environ["DATABASE_URL"]) as pool:
         org = f"escenario-{turnos}-{uuid4()}"
-        limites = {a: dict.fromkeys(RECURSOS, 1_000_000) for a in AMBITOS}
-        limites["organizacion"]["tokens"] = 10_000_000
+        limites = {a: dict.fromkeys(RECURSOS, limite) for a in AMBITOS}
+        limites["organizacion"]["tokens"] = 100_000_000 if limite == 3_000_000 else 10_000_000
         cuenta = Consumo(pool, org, "c", "h", Politica(4, limites, {}))
         token = consumo_actual.set(cuenta)
         try:

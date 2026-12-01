@@ -442,7 +442,7 @@ async def run_turn(
     # Se traen más mensajes de los que ve el LLM: el candado de cierre cuenta
     # el hilo COMPLETO del lead, no solo la ventana de contexto.
     recientes = await ctx.store.recent_messages(
-        conv.id, max(STALL_LOOKBACK, 2 * settings.stall_max_turns + 2)
+        conv.id, max(settings.history_window, STALL_LOOKBACK, 2 * settings.stall_max_turns + 2)
     )
     history = recientes[-settings.history_window :]
     messages: list[dict[str, Any]] = [{"role": "system", "content": system}] + [
@@ -812,7 +812,7 @@ async def _tool_loop(
         return continuidad
     reparaciones_comerciales = 0
     candidato_comercial = None
-    rondas = MAX_TOOL_ROUNDS + 3 if runtime.comercial_tools() else MAX_TOOL_ROUNDS
+    rondas = getattr(getattr(ctx, "settings", None), "commercial_tool_rounds", 10) if runtime.comercial_tools() else MAX_TOOL_ROUNDS
     for _ in range(rondas):
         try:
             if runtime.adjunto_sin_peticion:

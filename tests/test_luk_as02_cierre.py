@@ -43,7 +43,7 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
             return httpx.Response(200,json={"data":{"limit":1,"limit_remaining":1,"limit_reset":None}})
         if ruta.endswith("/endpoints"):
             return httpx.Response(200,json={"data":{"endpoints":[{
-                "tag":"sintetico","context_length":1_000_000,"max_completion_tokens":1024,
+                "tag":"sintetico","context_length":1_000_000,"max_completion_tokens":16384,
                 "pricing":{"prompt":"0.0000006","completion":"0.000001"},
             }]}})
         contador += 1
@@ -54,7 +54,7 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
         await limite.comprobar()
         hooks={"request":[limite.antes],"response":[limite.despues]}
         async with httpx.AsyncClient(transport=transporte,event_hooks=hooks) as cliente:
-            cuerpo={"model":MODELO,"messages":[{"role":"user","content":"Sintético"}],"max_tokens":1024,"provider":limite.ruta}
+            cuerpo={"model":MODELO,"messages":[{"role":"user","content":"Sintético"}],"max_tokens":8192,"provider":limite.ruta}
             await cliente.post(f"{BASE}/chat/completions",json=cuerpo)
             with pytest.raises(PresupuestoLaboratorio):
                 await cliente.post(f"{BASE}/chat/completions",json=cuerpo)
@@ -82,7 +82,7 @@ async def test_memoria_y_respuesta_en_la_misma_inferencia(respx_mock):
 
     ctx = SimpleNamespace(crm=crm,llm=Modelo(),agenda_enabled=False)
     runtime = ToolRuntime(ctx,Conversation(1,"sintetica"),"hilo",dispatch_id="d",comercial_inbound_id="m",
-                          comercial_enabled=True,comercial_inbound_text="Actualmente vendo perfumes")
+                          comercial_enabled=True,comercial_inbound_text="También vendo perfumes")
     assert "tres fragancias" in await _tool_loop(ctx,[],runtime)
     assert ctx.llm.llamadas == 1
     assert registro.call_count == 1
@@ -103,6 +103,40 @@ async def test_recupera_resolucion_por_proyecto_sin_repetir_una_comunicada():
     assert resultado["data"]["textoParaCliente"] == "Sobre «Perfumes artesanales»: Podemos revisar una pieza."
     otra = await runtime.execute("comercial_consultar_interna",{"proyecto":"perfumes tienda"},"c")
     assert "textoParaCliente" not in otra["data"]
+    reordenada = await runtime.execute("comercial_consultar_interna",{"proyecto":"Artesanales: publicidad de perfumes"},"d")
+    assert reordenada["data"]["estado"] == "resuelta"
+
+
+async def test_seguimiento_explicito_confirma_recibo_sin_promesa(respx_mock):
+    crm = CrmClient("http://crm.test", "synthetic-key")
+    try:
+        respx_mock.get("http://crm.test/api/bot/comercial").respond(200, json={
+            "cotizaciones": [], "nuevoProyectoPendiente": True, "seguimientoConsultas": True,
+            "consultas": [{"id":"consulta", "proyecto":"Difusión", "tipo":"alcance", "estado":"pendiente"}],
+        })
+        registro = respx_mock.post("http://crm.test/api/bot/comercial").respond(200, json={
+            "consultaId":"consulta", "resultadoNegocio":"seguimiento_registrado",
+        })
+        runtime = ComercialTools(crm,"hilo","d","m",enabled=True,
+                                 inbound_text="Avísame por WhatsApp cuando haya respuesta sobre difusión.")
+        assert "Registré tu solicitud de seguimiento" in await runtime.iniciar([])
+        assert registro.call_count == 1
+        assert b'"action":"consulta_seguimiento"' in registro.calls[0].request.content
+        assert b'"mensajeOrigenId":"m"' in registro.calls[0].request.content
+    finally:
+        await crm.aclose()
+
+
+def test_recibo_de_consulta_sustituye_solo_la_respuesta_de_peticion_exclusiva():
+    runtime = ComercialTools(None,"hilo","d","m",enabled=True,
+                             inbound_text="Solo necesito esa consulta, sin cotizar todavía.")
+    runtime.consulta_interna = {"resultadoNegocio":"consulta_registrada"}
+    assert runtime.respuesta_verificada("El pago quedó confirmado.") == (
+        "Registré la consulta con el equipo. Por aquí puedes revisar su estado cuando quieras."
+    )
+    runtime.inbound_text = "Consulta con el equipo y dime qué opciones tengo."
+    respuesta = "Podemos revisar si te conviene empezar por una campaña pequeña."
+    assert runtime.respuesta_verificada(respuesta) == respuesta
 
 
 def test_busqueda_por_caracteristica_incluida_sin_confundir_exclusiones():
