@@ -111,7 +111,7 @@ async def test_consulta_comercial_no_envia_solo_emoji_tras_reparaciones(respx_mo
                           comercial_inbound_text="Para mi lavandería, ¿qué página recomiendas y cuánto cuesta?")
     result = await _tool_loop(ctx, [], runtime)
     assert result.startswith("No pude preparar una respuesta clara")
-    assert ctx.llm.calls == 3
+    assert ctx.llm.calls == 2
     assert runtime.handoff_reason is None
     runtime_corto = ToolRuntime(ctx, Conversation(2, "fixture"), "trusted", tz=ZoneInfo("UTC"),
                                 dispatch_id="d2", comercial_inbound_id="m2", comercial_enabled=True,
@@ -294,7 +294,7 @@ async def test_loop_registra_y_ejecuta_herramienta_con_id_real(respx_mock):
     from hashlib import sha256
     import json
     crm=CrmClient("http://crm.test","synthetic-commercial-key")
-    route=respx_mock.post("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200,json={"cotizacionId":"q","version":1,"estado":"pendiente","consentimiento":{"registrado":True,"preguntaPendiente":False}}))
+    route=respx_mock.post("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200,json={"cotizacionId":"q","version":1,"estado":"pendiente","resultadoNegocio":"cotizacion_creada","consentimiento":{"registrado":True,"preguntaPendiente":False}}))
     class Llm:
         calls=0
         async def complete(self,messages,tools):
@@ -437,6 +437,9 @@ async def test_respuestas_incompletas_no_confirman_cotizacion_ni_consentimiento(
     t=ComercialTools(crm,"conv","d","m",enabled=True)
     assert not (await t.execute('comercial_preparar',{'conceptos':[{'productoId':'p','cantidad':1}]},'crear'))['ok']
     assert 'propuesta todavía no quedó registrada' in t.respuesta_verificada('He registrado tu cotización')
+    assert not (await t.execute('comercial_solicitar_aprobacion',{'cotizacionId':'q','version':1,'avisar':True},'aviso-sin-propuesta'))['ok']
+    assert route.call_count == 1
+    t=ComercialTools(crm,"conv","d2","m2",enabled=True)
     route.mock(return_value=httpx.Response(200,json={"cotizacionId":"q","version":1,"estado":"pendiente","consentimiento":{"registrado":False,"preguntaPendiente":True}}))
     assert not (await t.execute('comercial_solicitar_aprobacion',{'cotizacionId':'q','version':1,'avisar':True},'consentir'))['ok']
     assert 'aviso todavía no quedó confirmado' in t.respuesta_verificada('Ya registré tu aviso')
@@ -478,7 +481,7 @@ def test_precio_no_autorizado_no_se_presenta_como_tarifa():
 async def test_propuesta_personalizada_sin_producto_preserva_solicitud(respx_mock):
     import json
     crm = CrmClient("http://crm.test", "synthetic-commercial-key")
-    route = respx_mock.post("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200,json={"cotizacionId":"q","version":1,"estado":"pendiente","consentimiento":{"registrado":False,"preguntaPendiente":False}}))
+    route = respx_mock.post("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200,json={"cotizacionId":"q","version":1,"estado":"pendiente","resultadoNegocio":"cotizacion_creada","consentimiento":{"registrado":False,"preguntaPendiente":False}}))
     runtime=ToolRuntime(SimpleNamespace(crm=crm),Conversation(1,"fixture"),"trusted",tz=ZoneInfo("UTC"),dispatch_id="dispatch",comercial_inbound_id="mensaje",comercial_enabled=True)
     resultado=await runtime.execute_comercial("comercial_preparar",{"conceptos":[],"pendientes":[{"descripcion":"A medida","solicitud":"Evaluar alcance"}]},"call")
     assert resultado["ok"]
@@ -497,6 +500,7 @@ async def test_folio_de_cotizacion_sale_del_registro_confirmado(respx_mock):
             "folio": "7a1b2c",
             "version": 1,
             "estado": "pendiente",
+            "resultadoNegocio": "cotizacion_creada",
             "consentimiento": {"registrado": False},
         },
     )
@@ -517,6 +521,7 @@ def test_propuesta_personalizada_pendiente_solicita_revision_interna():
     t=ComercialTools(object(),'conv','d','m',enabled=True)
     t.actual={'cotizacionId':'q','version':1,'estado':'pendiente'}
     t.operacion='preparar'
+    t.cotizacion_preparada=('abc123',1)
     assert any('comercial_solicitar_aprobacion' in x for x in t.observaciones('Tu propuesta sigue en revisión.'))
     t.operacion='solicitar_aprobacion'
     assert not any('comercial_solicitar_aprobacion' in x for x in t.observaciones('Tu propuesta sigue en revisión.'))
@@ -624,4 +629,23 @@ async def test_clip_automatico_no_reanuda_una_aceptacion_anterior(respx_mock):
     result = await tools.execute("comercial_contratar", {"cotizacionId": "q", "version": 1}, "contratar")
     assert result["ok"] and "clip" not in result["data"]
     assert route.call_count == 1
+    await crm.aclose()
+
+async def test_http_200_anterior_no_acredita_nueva_cotizacion(respx_mock):
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    post = respx_mock.post("http://crm.test/api/bot/comercial").respond(200, json={
+        "cotizacionId": "7a1b2c3d-1234-4321-8000-123456789abc", "version": 1,
+        "estado": "pendiente", "consentimiento": {"registrado": False}, "resultadoNegocio": "sin_cambios",
+    })
+    runtime = ComercialTools(crm, "hilo", "despacho", "entrante", enabled=True)
+    runtime.actual = {"cotizacionId": "anterior", "version": 1, "estado": "pendiente"}
+    result = await runtime.execute("comercial_preparar", {
+        "conceptos": [], "nuevaNegociacion": True, "proyecto": "Campaña independiente",
+        "pendientes": [{"descripcion": "Campaña", "solicitud": "Publicidad de lanzamiento"}],
+    }, "llamada")
+    assert result == {"ok": False, "error": "registro_no_confirmado", "resultadoNegocio": "sin_cambios"}
+    assert b"cotizacionId" not in post.calls[0].request.content
+    assert runtime.cotizacion_preparada is None
     await crm.aclose()

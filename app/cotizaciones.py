@@ -58,7 +58,7 @@ def buscar_cotizaciones(cotizaciones: list[dict], filtros: dict, zona: tzinfo) -
                 pass
         if (desde and (not fecha or fecha < desde)) or (hasta and (not fecha or fecha > hasta)):
             continue
-        proyecto = snapshot.get("especial") or ""
+        proyecto = q.get("proyecto") or snapshot.get("especial") or ""
         productos = [c.get("producto") or {} for c in snapshot.get("conceptos") or []]
         servicios = [str(p["nombre"]) for p in productos if p.get("nombre")]
         detalles = [str(p.get("descripcion") or "") for p in productos]

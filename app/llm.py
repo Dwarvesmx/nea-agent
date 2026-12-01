@@ -11,7 +11,7 @@ Gotchas del brief que se honran aquí:
 """
 from __future__ import annotations
 
-from app.consumo import ConsumoBloqueado, consumo_actual, registrar, reservar, tokens_estimados
+from app.consumo import ConsumoBloqueado, consumo_actual, estimar_reserva, registrar, reservar
 from io import BytesIO
 from math import ceil
 import wave
@@ -325,7 +325,10 @@ class OpenAiLlm:
         correlation_id = str(uuid4())
         for attempt in range(self.RETRIES + 1):
             salida = self._extras().get("max_tokens") or 1024
-            operacion = await reservar("tokens", tokens_estimados(messages, tools, salida)) if consumo_actual.get() else None
+            operacion = None
+            if consumo_actual.get():
+                legado, tokens = estimar_reserva(messages, tools, salida)
+                operacion = await reservar("tokens", legado, reserva_tokens=tokens)
             inicio = monotonic()
             status = None
             modelo_respuesta = None

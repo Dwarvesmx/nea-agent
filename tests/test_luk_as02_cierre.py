@@ -1,0 +1,155 @@
+import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from app.comercial_v1 import ComercialTools
+from app.crm import CrmClient
+from app.state import Conversation
+from app.tools import ToolRuntime
+from app.turn import _tool_loop
+from tests.presupuesto_luk_as02 import BASE, MODELO, LimiteOpenRouter, Medidor, PresupuestoLaboratorio
+
+
+async def test_presupuesto_acumulado_comparte_reservas_y_conserva_incertidumbre(tmp_path):
+    archivo = tmp_path / "laboratorio.sqlite"
+    a = Medidor(archivo)
+    b = Medidor(archivo)
+    solicitudes = await asyncio.gather(
+        asyncio.to_thread(a.reservar, Decimal(".6"), Decimal("1")),
+        asyncio.to_thread(b.reservar, Decimal(".6"), Decimal("1")),
+        return_exceptions=True,
+    )
+    aprobado = next(x for x in solicitudes if isinstance(x,int))
+    assert sum(isinstance(x,PresupuestoLaboratorio) for x in solicitudes) == 1
+    b.conciliar(aprobado,Decimal(".25"))
+    b.conciliar(aprobado,Decimal("0"))
+    a.reservar(Decimal(".55"),Decimal(".75"))
+    with pytest.raises(PresupuestoLaboratorio):
+        Medidor(archivo).reservar(Decimal(".21"),Decimal(".75"))
+
+
+async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
+    contador = 0
+    limite = LimiteOpenRouter("clave-ficticia","sintetico",tmp_path/"ledger.sqlite")
+    await limite.control.aclose()
+
+    def responder(req):
+        nonlocal contador
+        ruta=req.url.path
+        if ruta.endswith("/key"):
+            return httpx.Response(200,json={"data":{"limit":1,"limit_remaining":1,"limit_reset":None}})
+        if ruta.endswith("/endpoints"):
+            return httpx.Response(200,json={"data":{"endpoints":[{
+                "tag":"sintetico","context_length":1_000_000,"max_completion_tokens":1024,
+                "pricing":{"prompt":"0.0000006","completion":"0.000001"},
+            }]}})
+        contador += 1
+        return httpx.Response(200,json={"usage":{}})  # diagnóstico incierto
+
+    transporte=httpx.MockTransport(responder)
+    async with httpx.AsyncClient(base_url=BASE,transport=transporte) as limite.control:
+        await limite.comprobar()
+        hooks={"request":[limite.antes],"response":[limite.despues]}
+        async with httpx.AsyncClient(transport=transporte,event_hooks=hooks) as cliente:
+            cuerpo={"model":MODELO,"messages":[{"role":"user","content":"Sintético"}],"max_tokens":1024,"provider":limite.ruta}
+            await cliente.post(f"{BASE}/chat/completions",json=cuerpo)
+            with pytest.raises(PresupuestoLaboratorio):
+                await cliente.post(f"{BASE}/chat/completions",json=cuerpo)
+            with pytest.raises(PresupuestoLaboratorio):
+                await cliente.post(f"{BASE}/chat/completions",json={**cuerpo,"max_tokens":1025})
+    assert contador == 1
+
+
+async def test_memoria_y_respuesta_en_la_misma_inferencia(respx_mock):
+    crm = CrmClient("http://crm.test","ficticia")
+    respx_mock.get("http://crm.test/api/bot/comercial").respond(200,json={"cotizaciones":[],"ecp":{"nombre":"Rosa","memoria":[]}})
+    registro = respx_mock.post("http://crm.test/api/bot/comercial").respond(200,json={"resultadoNegocio":"memoria_actualizada","datos":1})
+
+    class Modelo:
+        llamadas = 0
+        async def complete(self,messages,tools):
+            self.llamadas += 1
+            assert any(t["function"]["name"]=="comercial_memoria" for t in tools)
+            assert any("Memoria comercial" in m.get("content","") for m in messages)
+            return SimpleNamespace(content="",tool_calls=[SimpleNamespace(
+                id="memoria",name="comercial_memoria",arguments={
+                    "datos":[{"campo":"giro","clase":"hecho_cliente","valor":"vendo perfumes","evidencia":"vendo perfumes"}],
+                    "respuesta":"Puedes mostrar tres fragancias de entrada y facilitar los pedidos por WhatsApp.",
+                })])
+
+    ctx = SimpleNamespace(crm=crm,llm=Modelo(),agenda_enabled=False)
+    runtime = ToolRuntime(ctx,Conversation(1,"sintetica"),"hilo",dispatch_id="d",comercial_inbound_id="m",
+                          comercial_enabled=True,comercial_inbound_text="Actualmente vendo perfumes")
+    assert "tres fragancias" in await _tool_loop(ctx,[],runtime)
+    assert ctx.llm.llamadas == 1
+    assert registro.call_count == 1
+    assert b'"mensajeOrigenId":"m"' in registro.calls[0].request.content
+    assert b'"respuesta"' not in registro.calls[0].request.content
+    await crm.aclose()
+
+
+async def test_recupera_resolucion_por_proyecto_sin_repetir_una_comunicada():
+    runtime = ComercialTools(object(),"hilo","d","m",enabled=True)
+    runtime.consultas = [
+        {"proyecto":"Perfumes artesanales","tipo":"alcance","estado":"resuelta","respuesta":"Podemos revisar una pieza."},
+        {"proyecto":"Perfumes tienda","tipo":"precio","estado":"comunicada","respuesta":"Tarifa por confirmar."},
+    ]
+    consulta = await runtime.execute("comercial_consultar_interna",{"proyecto":"perfumes"},"a")
+    assert consulta["error"] == "seleccionar_consulta"
+    resultado = await runtime.execute("comercial_consultar_interna",{"proyecto":"perfumes","tipo":"alcance"},"b")
+    assert resultado["data"]["textoParaCliente"] == "Sobre «Perfumes artesanales»: Podemos revisar una pieza."
+    otra = await runtime.execute("comercial_consultar_interna",{"proyecto":"perfumes tienda"},"c")
+    assert "textoParaCliente" not in otra["data"]
+
+
+def test_busqueda_por_caracteristica_incluida_sin_confundir_exclusiones():
+    runtime = ComercialTools(None, "hilo", "despacho", "entrada", enabled=True)
+    runtime.catalogo_actual = [
+        {"id": "uno", "nombre": "Solución A", "caracteristicas": ["Búsqueda por categorías"], "compatibles": ["dos"]},
+        {"id": "otro", "nombre": "Solución B", "exclusiones": ["Búsqueda por categorías"]},
+    ]
+    resultado = runtime.catalogo_para_modelo({"texto": "busqueda categorias"})
+    assert [p["id"] for p in resultado["productos"]] == ["uno"]
+    assert resultado["productos"][0]["compatibles"] == ["dos"]
+
+
+@pytest.mark.parametrize("respuesta", ["sí", "adelante", "me interesa"])
+async def test_interes_comercial_en_hilo_largo_conserva_turno(ctx, client, respx_mock, monkeypatch, respuesta):
+    from tests.conftest import CRM_URL, IDENTITY, despachar, mock_crm_basics
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    ctx.settings.stall_max_turns = 2
+    mock_crm_basics(respx_mock)
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial").respond(200, json={"productos": [], "cotizaciones": []})
+    conv = await ctx.store.get_or_create_conversation(IDENTITY)
+    await ctx.store.add_message(conv.id, "user", "Estoy comparando opciones para mi tienda.")
+    await ctx.store.add_message(conv.id, "assistant", "¿Quieres que comparemos qué incluye cada una?")
+    await despachar(client, ctx, esperar=True, text=respuesta)
+    assert ctx.llm.calls
+    assert (await ctx.store.get_or_create_conversation(IDENTITY)).stalled_at is None
+    mensajes = ctx.llm.calls[0]["messages"]
+    assert any(m["role"] == "user" and m["content"] == respuesta for m in mensajes)
+    assert not any("UNA línea cálida de cierre" in str(m["content"]) for m in mensajes)
+
+
+async def test_imagen_permanece_en_mensaje_del_cliente_con_alerta(ctx, client, respx_mock, monkeypatch):
+    from app.media import MediaPart
+    from tests.conftest import despachar, mock_crm_basics
+    from unittest.mock import AsyncMock
+    ctx.settings.stall_max_turns = 1
+    mock_crm_basics(respx_mock)
+    imagen = "data:image/png;base64,dGVzdA=="
+    monkeypatch.setattr("app.turn.media.describe_item", AsyncMock(return_value=MediaPart("Foto de muestra", imagen)))
+    await despachar(client, ctx, esperar=True, msg_type="image")
+    mensajes = ctx.llm.calls[0]["messages"]
+    assert any(m["role"] == "system" and "UNA línea cálida de cierre" in m["content"] for m in mensajes)
+    assert [m["role"] for m in mensajes if isinstance(m["content"], list)] == ["user"]
+
+
+def test_consulta_preexistente_con_cuota_agotada_informa_estado():
+    runtime = ComercialTools(None, "hilo", "despacho", "entrada", enabled=True)
+    runtime.consulta_interna = {"consultaId": "consulta", "proyecto": "Nueva sucursal",
+                               "resultadoNegocio": "sin_cambios", "estado": "en_revision"}
+    assert runtime.respaldo_cuota() == "Tu consulta sobre Nueva sucursal sigue en revisión."

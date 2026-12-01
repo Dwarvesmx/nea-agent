@@ -538,6 +538,10 @@ class ToolRuntime:
         resultado='La última operación no quedó confirmada.' if self.comercial_ultimo_resultado.get('ok') is False else 'La última operación devolvió un resultado confirmado; conserva únicamente los hechos de ese resultado.'
         return (resultado+' Responde de forma natural: explica brevemente esa limitación y atiende las preguntas comerciales con los datos comprobados. No repitas la operación ni pidas de nuevo un consentimiento ya expresado. No muestres identificadores ni códigos. Datos confirmados: '+json.dumps({'cotizacion':self._comercial.actual,'pedido':self._comercial.pedido,'resultado':self.comercial_ultimo_resultado},ensure_ascii=False))
 
+    def respaldo_cuota(self) -> str:
+        confirmado = self._comercial.respaldo_cuota() if self._comercial.enabled else None
+        return confirmado or "Alcancé el límite de atención de este periodo. Podemos retomar tu consulta por aquí más tarde."
+
     async def execute_comercial(self, name: str, args: dict[str, Any], tool_call_id: str) -> dict[str, Any]:
         self.comercial_ultimo_resultado = await self._comercial.execute(name, args, tool_call_id)
         return self.comercial_ultimo_resultado

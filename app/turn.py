@@ -448,6 +448,11 @@ async def run_turn(
     messages: list[dict[str, Any]] = [{"role": "system", "content": system}] + [
         {"role": m.role, "content": m.content} for m in history
     ]
+    if image_uris:
+        # El adjunto pertenece al cliente, incluso si el sistema agrega alertas después.
+        messages[-1]["content"] = [{"type": "text", "text": user_text}] + [
+            {"type": "image_url", "image_url": {"url": uri}} for uri in image_uris
+        ]
     # Hostilidad sostenida (AC-18): el CONTEO es determinista — el LLM salió
     # flaky contando entre turnos. Al tercer strike: alerta en el turno y
     # handoff garantizado más abajo aunque el modelo no llame la herramienta.
@@ -467,7 +472,8 @@ async def run_turn(
         del_lead,
         conv.phase,
         racha=settings.stall_filler_streak,
-        max_mensajes=settings.stall_max_turns,
+        # La fase de descubrimiento puede abarcar varios proyectos comerciales.
+        max_mensajes=0 if comercial_disponible else settings.stall_max_turns,
     )
     if cerrar_sin_rumbo:
         logger.info(
@@ -477,13 +483,6 @@ async def run_turn(
             racha_vacia(del_lead),
         )
         messages.append({"role": "system", "content": STALL_ALERT})
-    if image_uris:
-        # El último user message de este turno se vuelve multimodal: el
-        # historial persiste solo el texto; las imágenes viven en ESTE turno.
-        last = messages[-1]
-        last["content"] = [{"type": "text", "text": str(last["content"])}] + [
-            {"type": "image_url", "image_url": {"url": uri}} for uri in image_uris
-        ]
 
     # --- LLM con tools ----------------------------------------------------
     runtime = ToolRuntime(
@@ -501,6 +500,7 @@ async def run_turn(
         comercial_comprobantes=tuple(comprobantes),
         adjunto_sin_peticion=bool(adjuntos_zernio and not any((m.text or "").strip() for m in inbound)),
     )
+    cuota_bloqueada = False
     try:
         final_text = None
         if (streak < 3 and not cerrar_sin_rumbo and len(inbound) == 1
@@ -509,8 +509,8 @@ async def run_turn(
         if final_text is None:
             final_text = await _tool_loop(ctx, messages, runtime)
     except ConsumoBloqueado:
-        runtime.handoff_reason = runtime.handoff_reason or "error"
-        final_text = "Alcancé el límite de atención de este periodo. Una persona del equipo puede continuar contigo por aquí."
+        cuota_bloqueada = True
+        final_text = runtime.respaldo_cuota()
     except LlmExhausted as exc:
         registrar_llm("llm_solicita_pausa", correlation_id=exc.correlation_id, motivo="llm_exhausted")
         if not runtime.comercial_tools():
@@ -526,7 +526,7 @@ async def run_turn(
     # tiene, o escribió una nota para sí mismo. Se le pide UNA vez más; si
     # vuelve a salir mal, silencio + handoff error, igual que un LLM caído.
     previos = [m.content for m in recientes if m.role == "assistant"]
-    motivo = None if runtime.demo_offer or runtime.comercial_oferta_externa else _respuesta_invalida(final_text, previos)
+    motivo = None if cuota_bloqueada or runtime.demo_offer or runtime.comercial_oferta_externa else _respuesta_invalida(final_text, previos)
     if motivo is not None:
         logger.warning("turno %s: la respuesta %s — pido otra", identity, motivo)
         messages.append({"role": "assistant", "content": final_text})
@@ -535,13 +535,13 @@ async def run_turn(
         try:
             final_text = await _tool_loop(ctx, messages, runtime)
         except ConsumoBloqueado:
-            runtime.handoff_reason = runtime.handoff_reason or "error"
-            final_text = "Alcancé el límite de atención de este periodo. Una persona del equipo puede continuar contigo por aquí."
+            cuota_bloqueada = True
+            final_text = runtime.respaldo_cuota()
         except LlmExhausted as exc:
             llm_error = exc
             registrar_llm("llm_solicita_pausa", correlation_id=exc.correlation_id, motivo="llm_exhausted")
             final_text = None
-        if final_text is None or _respuesta_invalida(final_text, previos):
+        if not cuota_bloqueada and (final_text is None or _respuesta_invalida(final_text, previos)):
             if not runtime.comercial_tools():
                 logger.error("turno %s: la segunda respuesta tampoco sirve — silencio + handoff error", identity)
                 await _safe_handoff(ctx, str(crm_conv_id), "error", turno, llm_error=llm_error)
@@ -841,7 +841,7 @@ async def _tool_loop(
             reply=await ctx.llm.complete(limpio,tools=None)
         if not reply.tool_calls:
             observaciones=runtime.comercial_observaciones(reply.content)
-            if observaciones and reparaciones_comerciales < 2:
+            if observaciones and reparaciones_comerciales < 1:
                 if reply.content and _respuesta_invalida(reply.content, []) is None:
                     candidato_comercial = reply.content
                 reparaciones_comerciales+=1
@@ -897,6 +897,12 @@ async def _tool_loop(
                     "content": json.dumps(result, ensure_ascii=False, default=str),
                 }
             )
+            if len(reply.tool_calls) == 1 and tc.name == "comercial_memoria" and result.get("ok"):
+                texto = tc.arguments.get("respuesta")
+                if (isinstance(texto,str) and 0 < len(texto) <= 3000
+                        and _respuesta_invalida(texto,[]) is None
+                        and not runtime.comercial_observaciones(texto)):
+                    return await runtime.comercial_respuesta(texto)
     registrar_llm("turno_limite_herramientas", comercial=bool(runtime.comercial_tools()),
                   tenia_texto=bool(candidato_comercial), turno_hash=runtime.comercial_turno_hash())
     if runtime.comercial_tools():

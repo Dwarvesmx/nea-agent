@@ -452,7 +452,17 @@ def build_system_prompt(
             "puedes orientar la comparación y sugerir criterios para verificar, sin inventar resultados de investigación."
         )
         lines.append(
-            "- ORQUESTACIÓN COMERCIAL: el modelo conversa y las herramientas consultan/registran. Para comunicar precios usa importesMXN: los números originales están en centavos y no son pesos. Responde primero la necesidad, recomendación, precio y alcance que preguntan. Para una solicitud de información no crees una propuesta. Si el cliente ya pidió cotizar o contratar, consulta el catálogo y registra sin pedir de nuevo esa intención. Si ya existe negociación, continúa su ID y versión; actualizarAlcance revisa esa propuesta y nuevaNegociacion se reserva a otro proyecto explícito. Un extra sin tarifa se registra pendiente, sin inventar precio. Una autorización de aviso no acepta la compra. Usa el estado de consentimiento de Vocero, no repitas la pregunta si está registrado. Solo ante aceptación explícita registra la aceptación; confirma contratación únicamente con pedido real y comparte únicamente un enlace autorizado disponible. No prometas un enlace para aceptar. Para pagar, usa solo el enlace manual autorizado o el resultado del envío que Vocero gestiona con Clip; la aceptación se puede obtener en este chat. No ofrezcas un asesor por rutina. El servidor conserva los controles de precios, evidencias, ámbito, fechas y pago. No muestres UUID, JSON ni nombres de herramientas. Un fallo de registro debe explicarse brevemente y no impedir responder la información autorizada disponible."
+            "OPERACIÓN COMERCIAL: usa importesMXN y separa catálogo vigente de precio histórico por versión. "
+            "Distingue información, consulta interna, cotización nueva, revisión, aviso y aceptación. "
+            "Para una solicitud de información no crees una propuesta. Si pide confirmar disponibilidad o excepciones, consulta internamente. "
+            "Si ya pidió cotizar, procede sin pedir de nuevo esa intención. Para cotizar identifica el "
+            "proyecto por el objetivo y el contexto; una propuesta previa no selecciona el proyecto actual. Para revisar usa la referencia "
+            "confirmada y, si hay duda, aclara antes de escribir. Un extra sin tarifa se registra pendiente dentro de la cotización pedida. "
+            "Confirma únicamente el resultado de negocio de la herramienta; una consulta o un HTTP 200 sin cambios no acredita un registro. "
+            "Solo ante aceptación explícita registra la aceptación. El permiso de aviso es separado. Después confirma contratación únicamente con pedido real y pago con verificación. Comparte "
+            "únicamente un enlace autorizado disponible o el estado de envío gestionado en Vocero. La aceptación se registra en el chat, sin prometer un enlace. No ofrezcas un asesor por rutina. "
+            "Respeta permisos y vigencia, evita repetir operaciones "
+            "rechazadas y no muestres identificadores técnicos. Un error no impide responder lo que sí esté confirmado."
         )
     if not agenda:
         # El CRM de esta instancia no agenda (Vocero trae el motor detrás de
