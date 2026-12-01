@@ -17,7 +17,7 @@ from app.cotizaciones import buscar_cotizaciones
 from app.llm import registrar_llm
 
 _REF = {"cotizacionId": {"type": "string"}, "version": {"type": "integer", "minimum": 1}}
-_LINE = {"type": "object", "properties": {"productoId": {"type": "string"}, "cantidad": {"type": "integer", "minimum": 1, "maximum": 1000}, "baseId": {"type": "string"}, "cobertura": {"type":"string","enum":["adicional","superior","renovacion"],"description":"Si se combina con web, catálogo o citas, identifica dominio adicional, hosting superior o renovación posterior; no cobrar la inclusión inicial."}, "inicioMes": {"type":"integer","minimum":1,"description":"Para renovación combinada con paquete, mes de inicio desde 13."}}, "required": ["productoId", "cantidad"], "additionalProperties": False}
+_LINE = {"type": "object", "properties": {"productoId": {"type": "string"}, "cantidad": {"type": "integer", "minimum": 1, "maximum": 1000}, "baseId": {"type": "string"}, "cobertura": {"type":"string","enum":["adicional","superior","renovacion"],"description":"Si se combina con web, catálogo o citas, identifica dominio adicional, hosting superior o renovación posterior; no cobrar la inclusión inicial."}, "inicioMes": {"type":"integer","minimum":1,"description":"Para renovación combinada con paquete, mes de inicio desde 13."}, "modalidad": {"type":"string","enum":["alta_estandar","renovacion","dominio_propio","dominio_especial","especial"],"description":"Identifica la modalidad solo si el alcance del cliente es claro. Ante duda, omite la modalidad y conserva la solicitud para revisión. El servidor decide si requiere aprobación."}}, "required": ["productoId", "cantidad"], "additionalProperties": False}
 
 
 def _tool(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -32,7 +32,7 @@ TOOL_SCHEMAS = [
         "desde": {"type": "string", "description": "Fecha YYYY-MM-DD inclusiva"}, "hasta": {"type": "string", "description": "Fecha YYYY-MM-DD inclusiva"},
         "orden": {"type": "string", "enum": ["primera", "ultima", "menor_importe", "mayor_importe"]},
     }, []),
-    _tool("comercial_preparar", "Continúa la negociación activa por defecto. Usa nuevaNegociacion=true únicamente para otro proyecto o una segunda solicitud explícita; actualizarAlcance=true para cambiar la misma propuesta y cotizacionId para elegirla. Un sí inmediato a una oferta inequívoca puede autorizar la primera cotización; no autoriza avisos, compras ni un proyecto nuevo. Prepara cotización con precios calculados por servidor. Solo comunicar como oferta final si estado=aprobada. Si pendiente, es propuesta interna, solicita aprobación y conserva cotizacionId/version. Registra modificaciones sin tarifa autorizada en pendientes con descripcion y solicitud; no inventes productoId, precio cero ni incompatibilidades. Puedes combinar múltiples extras conocidos con pendientes. Si la solicitud no tiene producto aplicable, usa conceptos vacío y registra la necesidad en pendientes para revisión; nunca inventes precios.", {"cotizacionId":{"type":"string"},"nuevaNegociacion":{"type":"boolean"},"actualizarAlcance":{"type":"boolean"},"version":{"type":"integer","minimum":1},"conceptos": {"type": "array", "items": _LINE, "minItems": 0, "maxItems": 40}, "especial": {"type": "string"}, "pendientes": {"type":"array","maxItems":40,"items":{"type":"object","properties":{"descripcion":{"type":"string"},"solicitud":{"type":"string"}},"required":["descripcion","solicitud"],"additionalProperties":False}}}, ["conceptos"]),
+    _tool("comercial_preparar", "Continúa la negociación activa por defecto. Usa nuevaNegociacion=true únicamente para otro proyecto o una segunda solicitud explícita; actualizarAlcance=true para cambiar la misma propuesta y cotizacionId para elegirla. Un sí inmediato a una oferta inequívoca puede autorizar la primera cotización; no autoriza avisos, compras ni un proyecto nuevo. Prepara cotización con precios calculados por servidor. Solo comunicar como oferta final si estado=aprobada. Si pendiente, es propuesta interna, solicita aprobación y conserva cotizacionId/version. Si se conoce una tarifa en las condiciones autorizadas, comunícala como sujeta a revisión, sin usar el subtotal estándar como precio de una renovación o excepción. Continúa asesorando mientras se revisa, sin repetir la solicitud de aprobación sin un cambio. Registra modificaciones sin tarifa autorizada en pendientes con descripcion y solicitud; no inventes productoId, precio cero ni incompatibilidades. Puedes combinar múltiples extras conocidos con pendientes. Si la solicitud no tiene producto aplicable, usa conceptos vacío y registra la necesidad en pendientes para revisión; nunca inventes precios.", {"cotizacionId":{"type":"string"},"nuevaNegociacion":{"type":"boolean"},"actualizarAlcance":{"type":"boolean"},"version":{"type":"integer","minimum":1},"conceptos": {"type": "array", "items": _LINE, "minItems": 0, "maxItems": 40}, "especial": {"type": "string"}, "pendientes": {"type":"array","maxItems":40,"items":{"type":"object","properties":{"descripcion":{"type":"string"},"solicitud":{"type":"string"}},"required":["descripcion","solicitud"],"additionalProperties":False}}}, ["conceptos"]),
     _tool("comercial_solicitar_aprobacion", "Registra la solicitud interna sin transferir. Si el mensaje actual pide cotizar y autoriza el aviso por este WhatsApp, primero prepara la cotización y luego usa su ID y versión con avisar=true en el mismo turno. También usa avisar=true ante una afirmación natural a la pregunta vigente de aviso para esa cotización. Vocero verifica el mensaje y el contexto. Confirma el permiso solo si consentimiento.registrado es verdadero. Si falla, explica brevemente que no quedó confirmado. Si falta contexto, registra la solicitud sin avisar y pregunta una vez si quiere el aviso por este WhatsApp cuando aprueben su cotización.", {**_REF, "avisar": {"type": "boolean"}}, ["cotizacionId", "version"]),
     _tool("comercial_consultar_aprobacion", "Solo lectura. Recupera el estado vigente con el ID interno. Si el cliente solicita una versión anterior, identifica la cotización primero sin filtrar por versión y luego indica aquí la versión pedida. Una versión histórica es solo para consulta.", _REF, ["cotizacionId"]),
     _tool("comercial_aceptar", "Registra aceptación explícita de la propuesta aprobada en el mensaje actual. Una afirmación breve solo vale como respuesta inmediata a la pregunta del aviso de aprobación enviado para esa misma versión. Permitir un aviso no es aceptar la propuesta. Si falta evidencia, pide una decisión clara sobre la propuesta aprobada, sin exigir una frase literal. Espera estado=aceptada con cotizacionId/version coincidentes antes de contratar. No implica pago.", _REF, ["cotizacionId", "version"]),
@@ -95,6 +95,7 @@ class ComercialTools:
         self.claves_preparacion: dict[str, str] = {}
         self.aviso_diagnostico = False
         self.importes_confirmados: set[int] = set()
+        self.modalidades_comerciales = False
 
     async def iniciar(self, messages: list[dict[str, Any]]) -> str | None:
         if self.iniciado or (self.inbound_text is None and not self.comprobantes):
@@ -496,6 +497,8 @@ class ComercialTools:
                 action = name.removeprefix("comercial_")
                 body = {"action": action, "conversationId": self.conversation_id, "requestKey": key}
                 if action == "preparar":
+                    if not self.modalidades_comerciales and any(isinstance(linea, dict) and linea.get("modalidad") for linea in args["conceptos"]):
+                        return {"ok": False, "error": "modalidad_no_disponible"}
                     body["propuesta"] = {k:v for k,v in args.items() if k not in {'cotizacionId','nuevaNegociacion','actualizarAlcance','version'}}
                     body['mensajeOrigenId']=self.inbound_message_id
                     body.update({k:args[k] for k in ('cotizacionId','nuevaNegociacion','actualizarAlcance','version') if k in args})
@@ -593,6 +596,7 @@ class ComercialTools:
                     return {"ok": True, "data": payload}
                 if name == "comercial_catalogo":
                     self.cotizaciones = payload.get("cotizaciones") or []
+                    self.modalidades_comerciales = payload.get("modalidadesComerciales") is True
                 self.clip_disponible = payload.get('clipDisponible') is True
                 self.cobros_generales = payload.get('cobrosGenerales') is True
                 self.pedidos_spei.update(p['cotizacion_id'] for p in payload.get('pedidos', [])
@@ -649,7 +653,10 @@ class ComercialTools:
                 pedido = pedidos[0] if pedidos else {}
                 return {"ok": True, "enlace": pedido.get("enlace") if pedido.get("estado") not in {"cancelado", "pagado"} else None, "estado": pedido.get("estado", "sin_contratacion")}
             if name == "comercial_catalogo" and tool_call_id not in {"contexto", "contexto_busqueda"}:
-                return {"ok": True, "data": {"productos": payload.get("productos", [])}}
+                catalogo = {"productos": payload.get("productos", [])}
+                if self.modalidades_comerciales:
+                    catalogo["modalidadesComerciales"] = True
+                return {"ok": True, "data": catalogo}
             return {"ok": True, "data": payload}
         except Exception:
             # No propagar URL con token, evidencia ni detalles de transporte al modelo.

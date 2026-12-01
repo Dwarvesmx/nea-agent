@@ -54,6 +54,24 @@ async def test_preparacion_reintentada_conserva_clave(respx_mock):
     await crm.aclose()
 
 
+async def test_modalidad_comercial_requiere_contrato_vocero_compatible(respx_mock):
+    import json
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    url = "http://crm.test/api/bot/comercial"
+    respx_mock.get(url).respond(200, json={"productos": [], "modalidadesComerciales": True})
+    preparar = respx_mock.post(url).respond(422, json={"error": {"code": "prueba_sintetica"}})
+    tools = ComercialTools(crm, "conv", "despacho", "mensaje", enabled=True)
+    solicitud = {"conceptos": [{"productoId": "menu", "cantidad": 1, "modalidad": "renovacion"}]}
+    assert (await tools.execute("comercial_preparar", solicitud, "anterior"))["error"] == "modalidad_no_disponible"
+    assert not preparar.called
+    assert (await tools.execute("comercial_catalogo", {}, "catalogo"))["data"]["modalidadesComerciales"] is True
+    await tools.execute("comercial_preparar", solicitud, "nuevo")
+    assert json.loads(preparar.calls[0].request.content)["propuesta"] == solicitud
+    await crm.aclose()
+
+
 async def test_documento_sin_peticion_no_puede_ordenar_cotizacion(respx_mock):
     from app.turn import _tool_loop
     crm = CrmClient("http://crm.test", "synthetic-commercial-key")
