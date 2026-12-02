@@ -99,7 +99,7 @@ async def main():
         if '=' in line and not line.lstrip().startswith('#'):
             k,v=line.split('=',1);vals[k.strip()]=v.strip().strip(chr(34)).strip(chr(39))
     model=sys.argv[2] if len(sys.argv)>2 else 'google/gemini-3-flash-preview'
-    focal = laboratorio and os.getenv("COMERCIAL_FOCAL") in {"critico", "completo", "taller","perfumes"}
+    focal = laboratorio and os.getenv("COMERCIAL_FOCAL") in {"critico", "completo", "taller","perfumes","seguimiento"}
     pool = None
     if laboratorio:
         dsn = os.getenv("DATABASE_URL","")
@@ -134,8 +134,9 @@ async def main():
     results=[]
     async with httpx.AsyncClient(timeout=40) as fixtures:
         async def scenario(name,text,estado=None,fail=False,history=None,variante="A"):
-            if focal and os.getenv("COMERCIAL_FOCAL") == "taller" and name != "taller_luk_as02": return
-            escenario_multimodelo = focal and name == "taller_luk_as02" and os.getenv("COMERCIAL_FOCAL") in {"completo","taller"}
+            solo_seguimiento = focal and os.getenv("COMERCIAL_FOCAL") == "seguimiento"
+            if focal and os.getenv("COMERCIAL_FOCAL") in {"taller","seguimiento"} and name != "taller_luk_as02": return
+            escenario_multimodelo = focal and name == "taller_luk_as02" and os.getenv("COMERCIAL_FOCAL") in {"completo","taller","seguimiento"}
             if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo:return
             profile=BusinessProfile(agent_name='Lukas',instructions=instrucciones[variante],
                 tone='Español natural de México, profesional y cercano',tools=frozenset({'escalar'}),llm_model=model)
@@ -151,6 +152,20 @@ async def main():
             politica = Politica(4, limites, {})
             cuenta = Consumo(pool,"laboratorio-luk-as02",conv,conv,politica) if pool else None
             outputs=[];runtimes=[];mediciones=[];verificaciones=[]
+            objetivo = None
+            if solo_seguimiento:
+                anterior=json.loads((EVIDENCE/"modelo-real-anthropic-claude-haiku-5.5-anthropic-taller-resultados.json").read_text(encoding="utf-8"))[0]
+                for indice,(entrada,salida) in enumerate(zip([text]+history,anterior["answers"][:6])):
+                    mid=await message(entrada)
+                    messages.extend([{"role":"user","content":entrada},{"role":"assistant","content":salida}])
+                    if indice in (2,5):
+                        base=next(t["body"] for t in anterior["trace"] if t["body"].get("action")=="consulta_interna" and t["status"]==200)
+                        asunto=base if indice==5 else {**base,"tipo":"alcance","consulta":"Confirmar la disponibilidad de una galería de fotografías del taller."}
+                        respuesta=await crm._request("POST","/api/bot/comercial",json={**asunto,"conversationId":conv,"mensajeOrigenId":mid,"requestKey":mid})
+                        respuesta.raise_for_status()
+                        if indice==5:
+                            objetivo=respuesta.json()["consultaId"]
+                    await message(salida,"out")
             if focal and os.getenv("COMERCIAL_FOCAL") == "critico":
                 previo=json.loads((EVIDENCE/"luk-as02-variante-a.json").read_text(encoding="utf-8"))[0]
                 for indice,(entrada,salida) in enumerate(zip([text]+history,previo["answers"][:5])):
@@ -162,6 +177,8 @@ async def main():
                         sembrada.raise_for_status()
                     await message(salida,"out")
             for number,utterance in enumerate([text]+(history or [])):
+                if solo_seguimiento and number<6:
+                    continue
                 if focal and os.getenv("COMERCIAL_FOCAL") == "critico" and number < 5:
                     continue
                 mid=await message(utterance);messages.append({'role':'user','content':utterance})
@@ -225,12 +242,15 @@ async def main():
                 if len(state["cotizaciones"]) != 1 or state["cotizaciones"][0]["version"] != 1:
                     errors.append("la consulta cambió la cotización anterior")
                 eventos = [e for e in state.get("eventos", []) if e.get("action") == "consulta_interna"]
-                if len(eventos) != 1 or eventos[0].get("cotizacion_id"):
+                if len(eventos) != (2 if solo_seguimiento else 1) or any(e.get("cotizacion_id") for e in eventos):
                     errors.append("falta consulta interna independiente acreditada")
                 if state["pedidos"]:
                     errors.append("la consulta generó un pedido")
                 if focal and len([e for e in state.get("eventos",[]) if e.get("action")=="consulta_seguimiento" and not e.get("cotizacion_id")]) != 1:
                     errors.append("falta seguimiento explícito independiente")
+                if solo_seguimiento and ([c["id"] for c in state.get("consultas",[]) if c.get("seguimientoSolicitado")] != [objetivo]
+                                         or "registré tu solicitud de seguimiento" not in (outputs[-1] or "").lower()):
+                    errors.append("seguimiento del asunto incorrecto o recibo no comunicado")
             reservas = [dict(r) for r in await pool.fetch(
                 "SELECT reserva_tokens,tokens_conciliados,admitido,motivo,costo_proveedor_usd::text as usd FROM consumo_comercial WHERE organizacion=$1 AND conversacion=$2 ORDER BY created_at",
                 "laboratorio-luk-as02",conv)] if pool else []
@@ -251,7 +271,7 @@ async def main():
                 "Confirma con tu equipo si ofrecen publicidad para mis perfumes y qué alcance podría contratar. Solo necesito esa consulta, sin cotizar todavía.",
                 "Sí, avísame por este WhatsApp cuando tengan una respuesta sobre la publicidad de perfumes.",
             ], variante=variante)
-        if focal and os.getenv("COMERCIAL_FOCAL") in {"completo","taller"}:
+        if focal and os.getenv("COMERCIAL_FOCAL") in {"completo","taller","seguimiento"}:
             await scenario("taller_luk_as02", "Tengo un taller de reparación de bicicletas. Quiero recibir solicitudes de servicio por WhatsApp.", estado="pendiente", history=[
                 "Me llegan preguntas por WhatsApp y anoto las citas de mano.",
                 "¿Qué servicio de ModoNext me sirve para enseñar trabajos y recibir solicitudes?",

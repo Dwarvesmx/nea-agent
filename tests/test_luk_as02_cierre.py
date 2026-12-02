@@ -181,6 +181,20 @@ def test_presupuesto_del_cliente_no_se_confunde_con_precio():
     assert runtime.importes_no_confirmados("Tienes $500 MXN de anticipo.") == ["$500"]
 
 
+async def test_busca_consulta_por_asunto_si_dos_comparten_titulo():
+    runtime = ComercialTools(None,"hilo","d","m",enabled=True)
+    runtime.consultas = [
+        {"id":"inventario","proyecto":"Taller central","tipo":"alcance","estado":"pendiente","objeto":["integracion","inventario"]},
+        {"id":"galeria","proyecto":"Taller central","tipo":"alcance","estado":"pendiente","objeto":["galeria","fotografias"]},
+    ]
+    respuesta = await runtime.execute("comercial_consultar_interna",{"proyecto":"Integrar inventario"},"a")
+    assert respuesta["data"]["consultaId"] == "inventario"
+    respuesta = await runtime.execute("comercial_consultar_interna",{"proyecto":"Taller central: integrar inventario"},"c")
+    assert respuesta["data"]["consultaId"] == "inventario"
+    ambigua = await runtime.execute("comercial_consultar_interna",{"proyecto":"Taller central"},"b")
+    assert ambigua["error"] == "seleccionar_consulta"
+
+
 @pytest.mark.parametrize("respuesta", ["sí", "adelante", "me interesa"])
 async def test_interes_comercial_en_hilo_largo_conserva_turno(ctx, client, respx_mock, monkeypatch, respuesta):
     from tests.conftest import CRM_URL, IDENTITY, despachar, mock_crm_basics

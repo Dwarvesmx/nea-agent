@@ -37,7 +37,7 @@ TOOL_SCHEMAS = [
                          "valor":{"type":"string","maxLength":160},"evidencia":{"type":"string","maxLength":200},
                          "proyecto":{"type":"string","maxLength":80}},"required":["campo","clase","valor","evidencia"]}},
            "respuesta":{"type":"string","maxLength":3000}},["datos"]),
-    _tool("comercial_consultar_interna","Consulta interna de solo lectura. Indica el proyecto que pidió retomar. Aclara coincidencias múltiples. Si hay resolución del proyecto puedes comunicar textoParaCliente dentro de la respuesta al cliente. La resolución es informativa y no autoriza precio ni aviso proactivo.",
+    _tool("comercial_consultar_interna","Consulta interna de solo lectura. Busca por título o por el asunto específico que el cliente pidió retomar. Aclara coincidencias múltiples. Si hay resolución puedes comunicar textoParaCliente. La resolución es informativa y no autoriza precio ni aviso proactivo.",
           {"proyecto":{"type":"string","maxLength":120},"tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]}},["proyecto"]),
     _tool("comercial_consulta_seguimiento","Registra la petición explícita de seguimiento por WhatsApp sobre una consulta administrativa existente. Usa el ID de comercial_consultar_interna. El recibo acredita el registro de la solicitud. No está programado el envío ni se autoriza una cotización.",
           {"consultaId":{"type":"string"}},["consultaId"]),
@@ -542,7 +542,7 @@ class ComercialTools:
                 return {"ok":False,"error":"argumentos_invalidos"}
             def palabras(texto: str) -> set[str]:
                 normal = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode().lower()
-                return set(re.findall(r"\b[a-z0-9]+\b", normal))
+                return {"integracion" if p.startswith("integra") else p for p in re.findall(r"\b[a-z0-9]+\b", normal)}
 
             dato = palabras(args["proyecto"])
             if not dato:
@@ -551,7 +551,9 @@ class ComercialTools:
             resultados = [c for c in candidatas if dato <= palabras(str(c.get("proyecto","")))]
             if not resultados:
                 tema = {p for p in dato if len(p)>=4} - {"para","sobre","este","esta","consulta","proyecto"}
-                resultados = [c for c in candidatas if len(tema & palabras(str(c.get("proyecto","")))) >= 2]
+                resultados = [c for c in candidatas if len(tema & set(c.get("objeto") or [])) >= 2]
+                if not resultados:
+                    resultados = [c for c in candidatas if len(tema & palabras(str(c.get("proyecto","")))) >= 2]
             if len(resultados) != 1:
                 opciones = [{"proyecto":c.get("proyecto"),"tipo":c.get("tipo"),"estado":c.get("estado")} for c in resultados[:5]]
                 return {"ok":False,"error":"seleccionar_consulta" if opciones else "consulta_no_encontrada","opciones":opciones}
