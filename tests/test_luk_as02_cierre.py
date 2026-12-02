@@ -55,6 +55,8 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
         hooks={"request":[limite.antes],"response":[limite.despues]}
         async with httpx.AsyncClient(transport=transporte,event_hooks=hooks) as cliente:
             cuerpo={"model":MODELO,"messages":[{"role":"user","content":"Sintético"}],"max_tokens":8192,"provider":limite.ruta}
+            with pytest.raises(PresupuestoLaboratorio):
+                await cliente.post(f"{BASE}/chat/completions",json={**cuerpo,"messages":[{"role":"user","content":"x"*1_000_000}]})
             await cliente.post(f"{BASE}/chat/completions",json=cuerpo)
             with pytest.raises(PresupuestoLaboratorio):
                 await cliente.post(f"{BASE}/chat/completions",json=cuerpo)
@@ -139,6 +141,14 @@ def test_recibo_de_consulta_sustituye_solo_la_respuesta_de_peticion_exclusiva():
     assert runtime.respuesta_verificada(respuesta) == respuesta
 
 
+def test_verificador_no_introduce_estado_de_pago_en_consulta_informativa():
+    runtime = ComercialTools(None,"hilo","d","m",enabled=True,inbound_text="¿Qué incluye el servicio?")
+    respuesta = "Incluye diseño y asesoría. El pago quedó confirmado."
+    assert runtime.respuesta_verificada(respuesta).strip() == "Incluye diseño y asesoría."
+    runtime.inbound_text = "¿Se confirmó mi pago?"
+    assert "El pago todavía no está confirmado." in runtime.respuesta_verificada(respuesta)
+
+
 def test_busqueda_por_caracteristica_incluida_sin_confundir_exclusiones():
     runtime = ComercialTools(None, "hilo", "despacho", "entrada", enabled=True)
     runtime.catalogo_actual = [
@@ -148,6 +158,27 @@ def test_busqueda_por_caracteristica_incluida_sin_confundir_exclusiones():
     resultado = runtime.catalogo_para_modelo({"texto": "busqueda categorias"})
     assert [p["id"] for p in resultado["productos"]] == ["uno"]
     assert resultado["productos"][0]["compatibles"] == ["dos"]
+    resultado = runtime.catalogo_para_modelo({"texto": "MOTO-01 necesito búsqueda por categorias para mi tienda"})
+    assert [p["id"] for p in resultado["productos"]] == ["uno"]
+    indice = runtime.catalogo_para_modelo({"texto": "MOTO-01"})
+    assert indice["productos"][0] == {"id":"uno","nombre":"Solución A"}
+
+
+async def test_recibo_seguimiento_prevalece_sobre_error_previo():
+    runtime = ComercialTools(object(),"hilo","d","m",enabled=True)
+    runtime.error_operacion = True
+    runtime.operacion = "consulta_interna"
+    runtime.seguimiento_confirmado = True
+    respuesta = await runtime.finalizar("Quedó registrada tu solicitud.")
+    assert "Registré tu solicitud de seguimiento" in respuesta and "propuesta" not in respuesta
+
+
+def test_presupuesto_del_cliente_no_se_confunde_con_precio():
+    runtime = ComercialTools(None,"hilo","d","m",enabled=True,inbound_text="Puedo invertir $500 MXN ahora.")
+    runtime.importes_confirmados = {249000}
+    assert runtime.importes_no_confirmados("Tienes $500 MXN disponibles. El servicio parte de $2,490 MXN.") == []
+    assert runtime.importes_no_confirmados("El servicio cuesta $500 MXN.") == ["$500"]
+    assert runtime.importes_no_confirmados("Tienes $500 MXN de anticipo.") == ["$500"]
 
 
 @pytest.mark.parametrize("respuesta", ["sí", "adelante", "me interesa"])

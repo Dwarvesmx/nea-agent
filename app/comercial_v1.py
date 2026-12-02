@@ -116,9 +116,11 @@ class ComercialTools:
         self.claves_preparacion: dict[str, str] = {}
         self.aviso_diagnostico = False
         self.importes_confirmados: set[int] = set()
+        self.presupuestos_cliente: set[int] = set()
         self.modalidades_comerciales = False
         self.catalogo_actual: list[dict] | None = None
         self.consulta_interna: dict | None = None
+        self.seguimiento_confirmado = False
         self.seguimiento_consultas = False
         self.preparacion_confirmada: dict | None = None
         self.consultas: list[dict] = []
@@ -157,7 +159,7 @@ class ComercialTools:
             consulta = self.consultas[0]
             registro = await self.execute("comercial_consulta_seguimiento", {"consultaId":consulta["id"]}, "seguimiento_explicito")
             if registro.get("ok"):
-                return "Registré tu solicitud de seguimiento sobre esa consulta. Puedes volver a preguntar por aquí para revisar si ya hay respuesta."
+                return self.respuesta_verificada(None)
         messages.append({"role": "system", "content": (
             "Para identificar una propuesta existente usa comercial_buscar_cotizaciones con las pistas del cliente o del proyecto identificado en mensajes recientes. "
             "No exijas folio ni elijas por recencia salvo que el cliente lo indique. Si hay varias coincidencias pide una aclaración breve con las opciones relevantes. "
@@ -178,6 +180,10 @@ class ComercialTools:
         if ecp := datos.get("ecp"):
             oportunidades = [{k:c.get(k) for k in ("proyecto","tipo","estado")} for c in self.consultas[:6]]
             memoria = list(ecp.get("memoria") or [])
+            for dato in memoria:
+                if dato.get("campo") == "presupuesto" and dato.get("clase") == "hecho_cliente":
+                    for importe in re.finditer(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",str(dato.get("valor",""))):
+                        self.presupuestos_cliente.add(int(Decimal(importe[1].replace(",",""))*100))
             # Únicamente declaraciones textuales de la actividad y del canal.
             entrada = self.inbound_text or ""
             canal = re.match(r"^(?:de momento |actualmente )?vendo por (WhatsApp|Instagram|Facebook|TikTok)\b", entrada, re.I)
@@ -265,6 +271,8 @@ class ComercialTools:
         return 'Recibí tu comprobante y quedó en revisión. Te avisaremos cuando se verifique el depósito.'
 
     async def finalizar(self, text: str | None) -> str | None:
+        if self.seguimiento_confirmado:
+            return self.respuesta_verificada(text)
         if self.busqueda is not None and self.busqueda["coincidencias"] != 1:
             opciones = self.busqueda["cotizaciones"]
             if not opciones:
@@ -361,8 +369,20 @@ class ComercialTools:
 
     def importes_no_confirmados(self, text: str) -> list[str]:
         if not self.importes_confirmados:return []
+        entrante=self.inbound_text or ""
+        presupuestos=set(self.presupuestos_cliente)
+        for dato in re.finditer(r"\b(?:presupuesto(?: de)?|puedo invertir|puedo gastar|tengo)\s*(?:de\s+)?\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",entrante,re.I):
+            presupuestos.add(int(Decimal(dato[1].replace(",",""))*100))
+        def es_presupuesto(m, cantidad):
+            if cantidad not in presupuestos:
+                return False
+            antes=text[max(0,m.start()-85):m.start()]
+            despues=text[m.end():m.end()+45]
+            return bool(re.search(r"(?:presupuesto(?:\s+de)?|tienes|puedes invertir|puedes gastar)\s*$",antes,re.I)
+                        and not re.search(r"^\s*(?:MXN\s*)?(?:de\s+)?(?:precio|mensual|pago|anticipo)",despues,re.I))
         return [m.group(0) for m in re.finditer(r'-?\$\s*-?[0-9][0-9,]*(?:\.[0-9]{1,2})?',text)
-                if int(Decimal(m.group(0).replace('$','').replace(',','').strip())*100) not in self.importes_confirmados]
+                if (cantidad:=int(Decimal(m.group(0).replace('$','').replace(',','').strip())*100)) not in self.importes_confirmados
+                and not es_presupuesto(m,cantidad)]
 
     def _atribuye_enlace_clip_a_tramite(self, text: str | None) -> bool:
         solicitud = self.inbound_text or ''
@@ -409,6 +429,8 @@ class ComercialTools:
         return problemas
 
     def respuesta_verificada(self, text: str | None) -> str | None:
+        if self.seguimiento_confirmado:
+            return "Registré tu solicitud de seguimiento sobre esa consulta. Puedes volver a preguntar por aquí para revisar si ya hay respuesta."
         entrada = unicodedata.normalize("NFKD", self.inbound_text or "").encode("ascii", "ignore").decode().lower()
         if (self.consulta_interna and self.consulta_interna.get("resultadoNegocio") == "consulta_registrada"
                 and re.search(r"\b(?:solo|unicamente)\b[^.!?]{0,80}\bconsulta\b", entrada)):
@@ -421,7 +443,11 @@ class ComercialTools:
         # viñetas) mientras revisa cada frase por separado.
         partes=re.split(r'(\n+|(?<=[.!?])\s+|\s+pero\s+|;\s*)',text or '')
         for indice in range(0, len(partes), 2):
-            partes[indice]=self._problema_operacion(partes[indice]) or partes[indice]
+            correccion = self._problema_operacion(partes[indice])
+            if correccion == "El pago todavía no está confirmado." and entrada and not self.pedido and not self.clip_resultado and not re.search(r"\b(?:pag\w*|cobr\w*|clip|spei)\b", entrada):
+                partes[indice] = ""
+            elif correccion:
+                partes[indice] = correccion
         salida=''.join(partes)
         if self.clip_disponible:
             salida = re.sub(r'https?://(?:(?:dev-)?pago\.payclip\.com|pago\.clip\.mx)/[^\s<>]+', 'el enlace de Clip', salida, flags=re.I)
@@ -703,6 +729,7 @@ class ComercialTools:
             if name == "comercial_consulta_seguimiento":
                 if payload.get("consultaId") != args["consultaId"] or payload.get("resultadoNegocio") != "seguimiento_registrado":
                     return {"ok":False,"error":"registro_no_confirmado"}
+                self.seguimiento_confirmado = True
                 return {"ok":True,"data":payload}
             if name == "comercial_consulta_interna":
                 if not payload.get("consultaId") or payload.get("proyecto") != args["proyecto"].strip() or payload.get("resultadoNegocio") not in {"consulta_registrada", "sin_cambios"}:
@@ -834,17 +861,24 @@ class ComercialTools:
         if ids := args.get("ids"):
             productos = [p for p in productos if p.get("id") in ids][:8]
         elif texto := args.get("texto"):
-            buscar = palabras(texto)
-            def coincide(producto: dict) -> bool:
+            buscar = palabras(texto) - {"moto","01","catalogo","para","con","las","los","una","que","por","del"}
+            def relevancia(producto: dict) -> int:
                 campos = [producto.get(k) or "" for k in ("id", "nombre", "tipo", "familia", "descripcion")]
                 campos.extend(producto.get("caracteristicas") or [])
-                return bool(buscar) and buscar <= palabras(" ".join(campos))
-            productos = [p for p in productos if coincide(p)][:8]
+                coincidencias = buscar & palabras(" ".join(campos))
+                return len(coincidencias) if len(coincidencias) >= min(2,len(buscar)) else 0
+            if buscar:
+                ranking = sorted(((relevancia(p), p) for p in productos), key=lambda par: -par[0])
+                productos = [p for puntuacion,p in ranking if puntuacion][:5]
+            else:
+                productos = [{k:v for k,v in p.items() if k in {"id", "nombre", "tipo", "precioEstado"}} for p in productos]
         else:
             productos = [{k:v for k,v in p.items() if k in {"id", "nombre", "tipo", "precioEstado"}} for p in productos]
         return {"productos": productos, "modalidadesComerciales": self.modalidades_comerciales}
 
     def respaldo_cuota(self) -> str | None:
+        if self.seguimiento_confirmado:
+            return self.respuesta_verificada(None)
         if self.consulta_interna and self.consulta_interna.get("resultadoNegocio") == "consulta_registrada":
             return "Tu consulta quedó registrada para revisión interna. Podemos retomar el tema por aquí."
         if self.consulta_interna and self.consulta_interna.get("resultadoNegocio") == "sin_cambios":

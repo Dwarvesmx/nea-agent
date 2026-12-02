@@ -54,6 +54,7 @@ class LimiteOpenRouter:
     def __init__(self, api_key: str, proveedor: str, archivo: Path, modelo: str = MODELO):
         self.proveedor = proveedor
         self.modelo = modelo
+        self.imagen_prueba = None
         self.control = httpx.AsyncClient(base_url=BASE,headers={"Authorization":f"Bearer {api_key}"},timeout=12)
         self.medidor = Medidor(archivo)
 
@@ -66,17 +67,24 @@ class LimiteOpenRouter:
             raise PresupuestoLaboratorio("No se acreditó un endpoint único de laboratorio")
         endpoint = endpoints[0]
         p = endpoint["pricing"]
-        campos = {"prompt","completion","request","input_cache_read","input_cache_write","discount"}
+        campos = {"prompt","completion","request","input_cache_read","input_cache_write","input_cache_write_1h","discount","overrides","web_search"}
         if any(_usd(valor)>0 for campo,valor in p.items() if campo not in campos):
             raise PresupuestoLaboratorio("El endpoint tiene cargos que el arnés no puede acotar")
-        if _usd(p.get("request",0)) != 0:
+        tarifas = [p, *p.get("overrides", [])]
+        if any(_usd(t.get("request",0)) != 0 for t in tarifas):
             raise PresupuestoLaboratorio("El endpoint cobra por solicitud")
-        entrada = max(_usd(p[k]) for k in ("prompt","input_cache_read","input_cache_write") if k in p)
-        salida = _usd(p["completion"])
+        if any(set(t) - campos - {"min_prompt_tokens"} for t in tarifas[1:]):
+            raise PresupuestoLaboratorio("Tramo tarifario no acotado")
+        campos_entrada = ("prompt","input_cache_read")
+        if not (self.modelo.startswith("anthropic/") and self.proveedor == "anthropic"):
+            campos_entrada += ("input_cache_write","input_cache_write_1h")
+        entrada = max(_usd(t[k]) for t in tarifas for k in campos_entrada if k in t)
+        salida = max(_usd(t["completion"]) for t in tarifas if "completion" in t)
         contexto = int(endpoint["context_length"])
         if not 0 < contexto <= 2_000_000 or int(endpoint.get("max_completion_tokens",0)) < MAX_SALIDA_COMPLEJA:
             raise PresupuestoLaboratorio("El endpoint no acredita límites compatibles")
         self.techo = entrada * contexto + salida * MAX_SALIDA_COMPLEJA
+        self.contexto = contexto
         self.ruta = {"only":[self.proveedor],"allow_fallbacks":False,"require_parameters":True,
                      "max_price":{"prompt":float(entrada*1_000_000),"completion":float(salida*1_000_000),"request":0,"image":0}}
 
@@ -93,10 +101,22 @@ class LimiteOpenRouter:
         if request.method != "POST" or str(request.url) != f"{BASE}/chat/completions":
             raise PresupuestoLaboratorio("Ruta de inferencia no prevista")
         cuerpo = json.loads(request.content)
+        for mensaje in cuerpo["messages"]:
+            partes = mensaje.get("content")
+            if isinstance(partes,list) and (
+                not self.imagen_prueba or partes != self.imagen_prueba
+            ):
+                raise PresupuestoLaboratorio("Contenido multimedia fuera de la prueba autorizada")
         if (cuerpo.get("model") != self.modelo or cuerpo.get("max_tokens") not in {MAX_SALIDA, MAX_SALIDA_COMPLEJA}
                 or cuerpo.get("provider") != self.ruta or cuerpo.get("stream") or cuerpo.get("plugins")
                 or cuerpo.get("transforms") or cuerpo.get("models")
-                or any(isinstance(m.get("content"),list) for m in cuerpo["messages"])):
+                or cuerpo.get("web_search_options")
+                or cuerpo.get("preset")
+                or b'"cache_control"' in request.content
+                or b'"prompt_cache_breakpoint"' in request.content
+                or b'"prompt_cache_options"' in request.content
+                or any(t.get("type") != "function" for t in cuerpo.get("tools", []))
+                or len(request.content) + cuerpo["max_tokens"] + 4096 > self.contexto):
             raise PresupuestoLaboratorio("La solicitud excede el contrato de costo comprobado")
         request.extensions["luk_as02_reserva"] = self.medidor.reservar(self.techo,await self.saldo())
 
