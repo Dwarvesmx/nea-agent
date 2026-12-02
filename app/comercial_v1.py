@@ -163,7 +163,9 @@ class ComercialTools:
         messages.append({"role": "system", "content": (
             "Para identificar una propuesta existente usa comercial_buscar_cotizaciones con las pistas del cliente o del proyecto identificado en mensajes recientes. "
             "No exijas folio ni elijas por recencia salvo que el cliente lo indique. Si hay varias coincidencias pide una aclaración breve con las opciones relevantes. "
-            "Si no encuentras coincidencias, explica el resultado y pide el dato mínimo. Una consulta es solo lectura. "
+            "Si el cliente pide identificar una cotización y no hay coincidencias, explica el resultado y pide el dato mínimo. "
+            "Para retomar un negocio o comparar servicios, usa el historial, la memoria comercial y el catálogo. "
+            "Una búsqueda de cotizaciones vacía no impide orientar al cliente. Una consulta es solo lectura. "
             "Usa comercial_consultar_aprobacion para mostrar detalles y estado verificados. Usa ID interno y versión exacta para cualquier cambio solicitado; "
             "menciona proyecto, folio y versión cuando ayuden a mantener el hilo. Identificar una propuesta no equivale a aprobar, aceptar, contratar, notificar ni cobrar."
         )})
@@ -276,12 +278,15 @@ class ComercialTools:
         if self.busqueda is not None and self.busqueda["coincidencias"] != 1:
             opciones = self.busqueda["cotizaciones"]
             if not opciones:
-                return "No encontré una cotización con esos datos. ¿Qué proyecto, servicio o importe recuerdas?"
+                if not text or not self._pide_orientacion_sin_consultar_cotizacion():
+                    return "No encontré una cotización con esos datos. ¿Qué proyecto, servicio o importe recuerdas?"
+                if self.importes_no_confirmados(text, exigir_fuente=True):
+                    return "Puedo orientarte sobre el alcance. ¿Qué opción te interesa revisar para confirmar su precio?"
             opciones_mencionadas = sum(
                 q["folio"] in (text or "").lower() or bool(q["proyecto"] and q["proyecto"].casefold() in (text or "").casefold())
                 for q in opciones
             )
-            if not text or "?" not in text or opciones_mencionadas < min(2, len(opciones)):
+            if opciones and (not text or "?" not in text or opciones_mencionadas < min(2, len(opciones))):
                 nombres = [f'{q["proyecto"] or ", ".join(q["servicios"]) or "Cotización"} (folio {q["folio"]}, versión {q["version"]})' for q in opciones[:3]]
                 return "¿A cuál te refieres?\n" + "\n".join(f"• {nombre}" for nombre in nombres)
         respuesta = self.respuesta_metodos or self.respuesta_verificada(text)
@@ -367,8 +372,9 @@ class ComercialTools:
             return 'La propuesta todavía no quedó registrada.'
         return None
 
-    def importes_no_confirmados(self, text: str) -> list[str]:
-        if not self.importes_confirmados:return []
+    def importes_no_confirmados(self, text: str, *, exigir_fuente: bool = False) -> list[str]:
+        if not self.importes_confirmados and not exigir_fuente:
+            return []
         entrante=self.inbound_text or ""
         presupuestos=set(self.presupuestos_cliente)
         for dato in re.finditer(r"\b(?:presupuesto(?: de)?|puedo invertir|puedo gastar|tengo)\s*(?:de\s+)?\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",entrante,re.I):
@@ -520,6 +526,13 @@ class ComercialTools:
         if result.get('metodoPago') in {'tarjeta', 'oxxo', 'spei'}:
             self.clip_resultado['metodoPago'] = result['metodoPago']
         return {"ok": True, **self.clip_resultado}
+
+    def _pide_orientacion_sin_consultar_cotizacion(self) -> bool:
+        texto = unicodedata.normalize('NFKD', self.inbound_text or '').encode('ascii', 'ignore').decode().lower()
+        return bool(
+            re.search(r'\b(?:que recuerdas|que (?:opcion|servicio)[^.!?]{0,80}(?:recomiend\w*|tendria sentido)|comparar opciones|solo quiero informacion)\b', texto)
+            and not re.search(r'\b(?:cotizacion(?:es)?|folios?|propuestas?|acept\w*|contrat\w*|pag(?:os?|ar|ad[oa]s?)|cobr\w*|consentimiento|avis\w*)\b', texto)
+        )
 
     def _rechaza_cotizacion(self) -> bool:
         texto = unicodedata.normalize('NFKD', self.inbound_text or '').encode('ascii', 'ignore').decode().lower()

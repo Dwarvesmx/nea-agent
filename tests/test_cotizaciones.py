@@ -84,3 +84,21 @@ async def test_version_historica_es_solo_lectura(respx_mock):
         assert lectura.called and not escrituras.called
     finally:
         await crm.aclose()
+async def test_busqueda_vacia_no_sustituye_la_orientacion_ni_habilita_escrituras():
+    tools = ComercialTools(None, "conv", "despacho", "mensaje", enabled=True)
+    tools.cotizaciones = []
+    orientacion = "Para la segunda cafetería, podemos revisar una página informativa."
+    buscar = "comercial_buscar_cotizaciones"
+    for consulta in (
+        "¿Qué recuerdas de mi negocio? Solo quiero información, sin cotizar.",
+        "Me refiero al segundo local. ¿Qué opción de página web me recomendarías? Solo quiero comparar opciones.",
+    ):
+        tools.inbound_text = consulta
+        assert (await tools.execute(buscar, {"texto": "segundo local"}, "buscar"))["ok"]
+        assert await tools.finalizar(orientacion) == orientacion
+        assert (await tools.execute("comercial_aceptar", {"cotizacionId": "q", "version": 1}, "aceptar"))["error"] == "seleccionar_negociacion"
+        assert "No encontré una cotización" in await tools.finalizar(None)
+        assert "$99999" not in await tools.finalizar(orientacion + " Cuesta $99999.")
+
+    tools.inbound_text = "¿Qué recuerdas de la cotización de la segunda cafetería?"
+    assert "No encontré una cotización" in await tools.finalizar(orientacion)
