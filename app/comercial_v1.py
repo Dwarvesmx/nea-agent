@@ -523,7 +523,7 @@ class ComercialTools:
 
     def _rechaza_cotizacion(self) -> bool:
         texto = unicodedata.normalize('NFKD', self.inbound_text or '').encode('ascii', 'ignore').decode().lower()
-        return bool(re.search(r'\bno\s+(?:quiero|deseo|necesito|solicito|prepares?|generes?|registres?)\b[^.!?\n]{0,50}\b(?:cotiz\w*|propuesta|presupuesto)\b', texto))
+        return bool(re.search(r'\bno\s+(?:quiero|deseo|necesito|solicito|prepares?|generes?|registres?)\b[^.!?\n]{0,50}\b(?:cotiz\w*|propuesta|presupuesto)\b|\bsin\s+cotizar(?:\s+(?:todavia|por ahora|de momento))?\s*(?=[,.!?]|$)', texto))
 
     async def execute(self, name: str, args: dict[str, Any], tool_call_id: str) -> dict[str, Any]:
         if not self.enabled or name not in NAMES:

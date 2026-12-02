@@ -99,7 +99,8 @@ async def main():
         if '=' in line and not line.lstrip().startswith('#'):
             k,v=line.split('=',1);vals[k.strip()]=v.strip().strip(chr(34)).strip(chr(39))
     model=sys.argv[2] if len(sys.argv)>2 else 'google/gemini-3-flash-preview'
-    focal = laboratorio and os.getenv("COMERCIAL_FOCAL") in {"critico", "completo", "taller","perfumes","seguimiento"}
+    modo = os.getenv("COMERCIAL_FOCAL")
+    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria"}
     pool = None
     if laboratorio:
         dsn = os.getenv("DATABASE_URL","")
@@ -135,8 +136,9 @@ async def main():
     async with httpx.AsyncClient(timeout=40) as fixtures:
         async def scenario(name,text,estado=None,fail=False,history=None,variante="A"):
             solo_seguimiento = focal and os.getenv("COMERCIAL_FOCAL") == "seguimiento"
-            if focal and os.getenv("COMERCIAL_FOCAL") in {"taller","seguimiento"} and name != "taller_luk_as02": return
-            escenario_multimodelo = focal and name == "taller_luk_as02" and os.getenv("COMERCIAL_FOCAL") in {"completo","taller","seguimiento"}
+            galeria_autonoma = focal and modo == "taller-galeria"
+            if focal and modo in {"taller","seguimiento","taller-galeria"} and name != "taller_luk_as02": return
+            escenario_multimodelo = focal and name == "taller_luk_as02" and modo in {"completo","taller","seguimiento","taller-galeria"}
             if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo:return
             profile=BusinessProfile(agent_name='Lukas',instructions=instrucciones[variante],
                 tone='Español natural de México, profesional y cercano',tools=frozenset({'escalar'}),llm_model=model)
@@ -242,7 +244,7 @@ async def main():
                 if len(state["cotizaciones"]) != 1 or state["cotizaciones"][0]["version"] != 1:
                     errors.append("la consulta cambió la cotización anterior")
                 eventos = [e for e in state.get("eventos", []) if e.get("action") == "consulta_interna"]
-                if len(eventos) != (2 if solo_seguimiento else 1) or any(e.get("cotizacion_id") for e in eventos):
+                if len(eventos) != (2 if solo_seguimiento or galeria_autonoma else 1) or any(e.get("cotizacion_id") for e in eventos):
                     errors.append("falta consulta interna independiente acreditada")
                 if state["pedidos"]:
                     errors.append("la consulta generó un pedido")
@@ -251,6 +253,20 @@ async def main():
                 if solo_seguimiento and ([c["id"] for c in state.get("consultas",[]) if c.get("seguimientoSolicitado")] != [objetivo]
                                          or "registré tu solicitud de seguimiento" not in (outputs[-1] or "").lower()):
                     errors.append("seguimiento del asunto incorrecto o recibo no comunicado")
+                if galeria_autonoma:
+                    escrituras = {t["result"].get("consultaId"): t["body"]["consulta"] for t in crm.trace
+                                  if t["body"].get("action")=="consulta_interna" and t["result"].get("resultadoNegocio")=="consulta_registrada"}
+                    seguimientos = [c["id"] for c in state.get("consultas",[]) if c.get("seguimientoSolicitado")]
+                    if (len(seguimientos)!=1 or "inventario" not in escrituras.get(seguimientos[0],"").casefold()
+                        or not any(re.search(r"galer[ií]a|fotograf",texto,re.I) for ident,texto in escrituras.items() if ident not in seguimientos)
+                        or "registré tu solicitud de seguimiento" not in (outputs[-1] or "").lower()):
+                        errors.append("inventario y galería no quedaron diferenciados con un recibo válido")
+                    memoria = state.get("ecp",{}).get("memoria",[])
+                    if (not any(m["campo"]=="presupuesto" and m["clase"]=="hecho_cliente" and "500" in m["valor"] for m in memoria)
+                        or not any(m["campo"]=="flexibilidad" for m in memoria)):
+                        errors.append("presupuesto flexible no persistido")
+                    if any((q.get("consentimiento") or {}).get("registrado") for q in state["cotizaciones"]):
+                        errors.append("consentimiento imprevisto para la cotización anterior")
             reservas = [dict(r) for r in await pool.fetch(
                 "SELECT reserva_tokens,tokens_conciliados,admitido,motivo,costo_proveedor_usd::text as usd FROM consumo_comercial WHERE organizacion=$1 AND conversacion=$2 ORDER BY created_at",
                 "laboratorio-luk-as02",conv)] if pool else []
@@ -271,12 +287,14 @@ async def main():
                 "Confirma con tu equipo si ofrecen publicidad para mis perfumes y qué alcance podría contratar. Solo necesito esa consulta, sin cotizar todavía.",
                 "Sí, avísame por este WhatsApp cuando tengan una respuesta sobre la publicidad de perfumes.",
             ], variante=variante)
-        if focal and os.getenv("COMERCIAL_FOCAL") in {"completo","taller","seguimiento"}:
+        if focal and modo in {"completo","taller","seguimiento","taller-galeria"}:
             await scenario("taller_luk_as02", "Tengo un taller de reparación de bicicletas. Quiero recibir solicitudes de servicio por WhatsApp.", estado="pendiente", history=[
                 "Me llegan preguntas por WhatsApp y anoto las citas de mano.",
                 "¿Qué servicio de ModoNext me sirve para enseñar trabajos y recibir solicitudes?",
                 "Puedo invertir $500 MXN ahora. Podría ampliar el presupuesto si me queda claro qué problema resuelve.",
-                "Antes de contratar, ¿me haces una muestra de cómo vería el cliente una solicitud de ajuste de frenos?",
+                ("Antes de contratar, ¿me haces una muestra de cómo vería el cliente una solicitud de ajuste de frenos? "
+                 "Por separado, consulta con tu equipo si la ficha puede incluir una galería de fotos de reparaciones, sin cotizar.") if modo=="taller-galeria"
+                else "Antes de contratar, ¿me haces una muestra de cómo vería el cliente una solicitud de ajuste de frenos?",
                 "Necesito además saber si se puede integrar el inventario de refacciones a nuestro sistema.",
                 "Confirma con tu equipo si pueden evaluar la integración de inventario del taller. Solo necesito esa consulta, sin cotizar todavía.",
                 "Sí, avísame por este WhatsApp cuando tengan respuesta sobre la integración de inventario.",

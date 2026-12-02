@@ -130,6 +130,9 @@ async def test_no_crea_cotizacion_cuando_cliente_la_rechaza(respx_mock):
     assert result == {"ok": False, "error": "cotizacion_no_solicitada"}
     assert not route.called
     assert not any('solicitó una cotización' in item for item in tools.observaciones("Te explico el servicio."))
+    tools.inbound_text = "Confirma con tu equipo la integración de inventario. Solo necesito esa consulta, sin cotizar todavía."
+    assert (await tools.execute("comercial_preparar", {"conceptos": []}, "call2"))["error"] == "cotizacion_no_solicitada"
+    assert not route.called
     tools.inbound_text = "Sí, deseo una cotización para mi lavandería."
     assert not tools._rechaza_cotizacion()
     await crm.aclose()
