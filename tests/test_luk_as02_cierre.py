@@ -125,6 +125,10 @@ async def test_seguimiento_explicito_confirma_recibo_sin_promesa(respx_mock):
         assert registro.call_count == 1
         assert b'"action":"consulta_seguimiento"' in registro.calls[0].request.content
         assert b'"mensajeOrigenId":"m"' in registro.calls[0].request.content
+        otro = ComercialTools(crm,"hilo","d2","m2",enabled=True,
+                              inbound_text="Solicito una nueva evaluación. Avísame por WhatsApp cuando haya respuesta sobre difusión.")
+        assert await otro.iniciar([]) is None
+        assert registro.call_count == 1
     finally:
         await crm.aclose()
 

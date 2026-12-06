@@ -1102,6 +1102,11 @@ class ToolRuntime:
         return out
 
     def _handoff(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self._comercial.enabled:
+            texto = normalize("NFKD", self._comercial.inbound_text or "").encode("ascii", "ignore").decode().lower()
+            solicitud = r"\b(?:hablar|pasame|comunica\w*|transfier\w*|atiend\w*|quiero)\b[^.!?\n]{0,48}\b(?:persona|humano|asesor|operador|agente humano|representante|alguien del equipo)\b"
+            if not re.search(solicitud, texto) or re.search(r"\b(?:no|sin|nunca)\b[^.!?\n]{0,45}\b(?:persona|humano|asesor|operador|representante)\b", texto):
+                return {"ok": False, "error": "transferencia_no_solicitada"}
         self.handoff_reason = str(args.get("reason") or "lead_request")
         return {
             "ok": True,

@@ -49,7 +49,7 @@ TOOL_SCHEMAS = [
         "orden": {"type": "string", "enum": ["primera", "ultima", "menor_importe", "mayor_importe"]},
     }, []),
     _tool("comercial_preparar", "Solo cuando pidan cotizar. Identifica el proyecto por la necesidad y los mensajes, sin exigir frases o folio. Para otro proyecto usa nuevaNegociacion sin cotizacionId. Para revisar el mismo, elige por búsqueda y usa actualizarAlcance con ID, versión y proyecto del resultado. Si hay duda, pregunta. Un servicio sin tarifa puede cotizarse con pendientes sin precio si así lo pidieron; para una consulta de disponibilidad o precio usa comercial_consulta_interna. Si parte de una consulta interna identificada añade su consultaId y el mismo proyecto. Solo un recibo de creación o revisión acredita escritura.", {"cotizacionId":{"type":"string"},"consultaId":{"type":"string"},"nuevaNegociacion":{"type":"boolean"},"actualizarAlcance":{"type":"boolean"},"proyecto":{"type":"string","maxLength":120},"version":{"type":"integer","minimum":1},"conceptos": {"type": "array", "items": _LINE, "minItems": 0, "maxItems": 40}, "especial": {"type": "string"}, "pendientes": {"type":"array","maxItems":40,"items":{"type":"object","properties":{"descripcion":{"type":"string"},"solicitud":{"type":"string"}},"required":["descripcion","solicitud"],"additionalProperties":False}}}, ["conceptos"]),
-    _tool("comercial_consulta_interna", "Registra una consulta administrativa para el proyecto identificado, sin cotizar ni transferir. Si el prospecto pide consultar al equipo y ya identificaste el proyecto y la decisión pendiente, ejecútala en ese turno. Si coincide con una consulta activa, recupérala. Solo consulta_registrada acredita un registro nuevo; no prometas avisos.", {
+    _tool("comercial_consulta_interna", "Registra una consulta administrativa para el proyecto identificado, sin cotizar ni transferir. Si el prospecto pide una evaluación nueva o actualizada, regístrala aunque exista una resolución anterior. Si solo pide recuperar una respuesta anterior, consulta su estado. Si coincide con una consulta activa, recupérala. Solo consulta_registrada acredita un registro nuevo. Confirma el permiso de WhatsApp solo cuando el recibo indique seguimientoSolicitado; eso no acredita envío.", {
         "proyecto":{"type":"string","maxLength":120},
         "tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]},
         "consulta":{"type":"string","maxLength":600},
@@ -154,6 +154,7 @@ class ComercialTools:
         if (
             datos.get("nuevoProyectoPendiente") and self.seguimiento_consultas
             and len(self.consultas) == 1 and self.consultas[0].get("id")
+            and not self._pide_nueva_evaluacion(pedido_aviso)
             and re.search(r"\bavisame\b[^.!?]{0,80}\bwhatsapp\b[^.!?]{0,120}\b(?:sobre|acerca de)\b", pedido_aviso)
         ):
             consulta = self.consultas[0]
@@ -440,6 +441,8 @@ class ComercialTools:
             problemas.append('La propuesta quedó pendiente: solicita su revisión interna con comercial_solicitar_aprobacion usando su ID y versión antes de confirmar que se solicitó. El consentimiento de aviso es independiente.')
         normal_user=unicodedata.normalize('NFKD',self.inbound_text or '').encode('ascii','ignore').decode().lower()
         normal_text=unicodedata.normalize('NFKD',text or '').encode('ascii','ignore').decode().lower()
+        if not self.consulta_interna and not self.error_operacion and self._pide_nueva_evaluacion(normal_user):
+            problemas.append("El cliente pide una evaluación nueva. Una resolución anterior solo es antecedente. Si el asunto está identificado, registra la consulta interna; si falta un dato indispensable, pregunta solo por ese dato. Confirma únicamente lo acreditado por el recibo.")
         if not self.actual and not self.version_historica_consultada and self.busqueda is None and not self.error_operacion and not self._rechaza_cotizacion() and re.search(r'(?:quiero|necesito|solicito|deseo).{0,60}cotiz|(?:prepara|registra).{0,40}(?:propuesta|cotiz)',normal_user):
             problemas.append('El cliente solicitó una cotización. Si tienes información suficiente, utiliza comercial_preparar; para un servicio fuera del catálogo usa conceptos vacío y pendientes sin precio. No afirmes registro sin respuesta real. Si faltan datos indispensables pregunta solamente por ellos.')
         if re.search(r'(?:quiero|necesito|solicito|deseo).{0,60}(?:cotiz|contrat)|(?:prepara|registra).{0,35}(?:propuesta|cotiz)',normal_user) and re.search(r'¿[^?]*(?:quieres|gustaria|parece|podemos)[^?]*(?:prepar|registr)[^?]*\?',normal_text):
@@ -454,6 +457,8 @@ class ComercialTools:
         entrada = unicodedata.normalize("NFKD", self.inbound_text or "").encode("ascii", "ignore").decode().lower()
         if (self.consulta_interna and self.consulta_interna.get("resultadoNegocio") == "consulta_registrada"
                 and re.search(r"\b(?:solo|unicamente)\b[^.!?]{0,80}\bconsulta\b", entrada)):
+            if self.consulta_interna.get("seguimientoSolicitado") is True:
+                return "Registré la consulta con el equipo y tu autorización para avisarte por este WhatsApp cuando haya respuesta."
             return "Registré la consulta con el equipo. Por aquí puedes revisar su estado cuando quieras."
         if self._atribuye_enlace_clip_a_tramite(text):
             return 'Todavía no tengo confirmación del envío del enlace de Clip.'
@@ -567,9 +572,16 @@ class ComercialTools:
             if q["proyecto"] or q["servicios"]
         ]
 
+    @staticmethod
+    def _pide_nueva_evaluacion(texto: str) -> bool:
+        return bool(
+            re.search(r"\b(?:nueva|otra)\s+(?:evaluacion|consulta)\b|\b(?:vuelve|volver)\s+a\s+evaluar\b", texto)
+            and re.search(r"\b(?:necesito|quiero|solicito|pido|registra|equipo|intern[ao])\b", texto)
+        )
+
     def _rechaza_cotizacion(self) -> bool:
         texto = unicodedata.normalize('NFKD', self.inbound_text or '').encode('ascii', 'ignore').decode().lower()
-        return bool(re.search(r'\bno\s+(?:quiero|deseo|necesito|solicito|prepares?|generes?|registres?)\b[^.!?\n]{0,50}\b(?:cotiz\w*|propuesta|presupuesto)\b|\bsin\s+cotizar(?:\s+(?:todavia|por ahora|de momento))?\s*(?=[,.!?]|$)', texto))
+        return bool(re.search(r'\b(?:no|sin|evita)\s+(?:\w+\s+){0,8}(?:cotizar|cotice[sn]?|cotizacion(?:es)?|propuestas?)\b|\bno\s+(?:quiero|deseo|necesito|solicito|prepares?|generes?|registres?)\b[^.!?\n]{0,50}\bpresupuesto\b', texto))
 
     async def execute(self, name: str, args: dict[str, Any], tool_call_id: str) -> dict[str, Any]:
         if not self.enabled or name not in NAMES:

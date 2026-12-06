@@ -138,6 +138,27 @@ async def test_no_crea_cotizacion_cuando_cliente_la_rechaza(respx_mock):
     await crm.aclose()
 
 
+def test_consulta_administrativa_no_es_solicitud_de_atencion_humana():
+    runtime = ToolRuntime(SimpleNamespace(crm=None), Conversation(1, "fixture"), "trusted",
+                          tz=ZoneInfo("UTC"), dispatch_id="d", comercial_inbound_id="m",
+                          comercial_enabled=True, comercial_inbound_text="Consulta con tu equipo si pueden evaluar mi solicitud.")
+    assert runtime._handoff({"reason": "lead_request"})["error"] == "transferencia_no_solicitada"
+    assert runtime.handoff_reason is None
+    runtime._comercial.inbound_text = "Quiero hablar con alguien del equipo, por favor."
+    assert runtime._handoff({"reason": "lead_request"})["ok"]
+
+
+def test_evaluacion_nueva_no_se_resuelve_con_antecedente():
+    from app.comercial_v1 import ComercialTools
+
+    tools = ComercialTools(None, "hilo", "despacho", "mensaje", enabled=True,
+                           inbound_text="Solicito una nueva evaluación de esta integración, sin generar cotización formal.")
+    assert tools._rechaza_cotizacion()
+    assert any("resolución anterior" in nota for nota in tools.observaciones("Ya hubo una respuesta."))
+    tools.consulta_interna = {"resultadoNegocio": "consulta_registrada"}
+    assert not any("resolución anterior" in nota for nota in tools.observaciones("Ya registré la evaluación."))
+
+
 def test_intencion_confirmada_y_extra_pendiente_no_bloquean_propuesta():
     prompt=build_system_prompt(profile=BusinessProfile(),context=None,
         conv=Conversation(1,'cafeteria'),agenda=False,comercial=True)
