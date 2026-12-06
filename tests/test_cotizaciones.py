@@ -102,3 +102,24 @@ async def test_busqueda_vacia_no_sustituye_la_orientacion_ni_habilita_escrituras
 
     tools.inbound_text = "¿Qué recuerdas de la cotización de la segunda cafetería?"
     assert "No encontré una cotización" in await tools.finalizar(orientacion)
+
+
+async def test_orientacion_recupera_antecedentes_sin_identificadores_ni_precios(respx_mock):
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    ruta = respx_mock.get("http://crm.test/api/bot/comercial").respond(
+        200, json={"cotizaciones": [
+            IDENTIDAD_Q,
+            *[propuesta(f"reciente-{i}", f"rec-{i}", f"Proyecto {i}", "Catálogo", "2026-12-01") for i in range(8)],
+            INVENTARIO_Q,
+        ], "ecp": {"memoria": []}},
+    )
+    tools = ComercialTools(crm, "conv", "despacho", "mensaje", enabled=True,
+                           inbound_text="¿Qué recuerdas de Almacén Norte? Solo quiero comparar opciones.")
+    mensajes = []
+    await tools.iniciar(mensajes)
+    antecedente, = [m["content"] for m in mensajes if m["content"].startswith("Antecedentes del hilo")]
+    assert "Almacén Norte" in antecedente and "Integración de inventario" in antecedente
+    assert "Estudio Azul" in antecedente and INVENTARIO not in antecedente and "195000" not in antecedente
+    assert tools.busqueda is None and tools.cotizacion_consultada is None
+    assert ruta.call_count == 1
+    await crm.aclose()

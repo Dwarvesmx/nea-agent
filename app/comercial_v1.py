@@ -49,7 +49,7 @@ TOOL_SCHEMAS = [
         "orden": {"type": "string", "enum": ["primera", "ultima", "menor_importe", "mayor_importe"]},
     }, []),
     _tool("comercial_preparar", "Solo cuando pidan cotizar. Identifica el proyecto por la necesidad y los mensajes, sin exigir frases o folio. Para otro proyecto usa nuevaNegociacion sin cotizacionId. Para revisar el mismo, elige por búsqueda y usa actualizarAlcance con ID, versión y proyecto del resultado. Si hay duda, pregunta. Un servicio sin tarifa puede cotizarse con pendientes sin precio si así lo pidieron; para una consulta de disponibilidad o precio usa comercial_consulta_interna. Si parte de una consulta interna identificada añade su consultaId y el mismo proyecto. Solo un recibo de creación o revisión acredita escritura.", {"cotizacionId":{"type":"string"},"consultaId":{"type":"string"},"nuevaNegociacion":{"type":"boolean"},"actualizarAlcance":{"type":"boolean"},"proyecto":{"type":"string","maxLength":120},"version":{"type":"integer","minimum":1},"conceptos": {"type": "array", "items": _LINE, "minItems": 0, "maxItems": 40}, "especial": {"type": "string"}, "pendientes": {"type":"array","maxItems":40,"items":{"type":"object","properties":{"descripcion":{"type":"string"},"solicitud":{"type":"string"}},"required":["descripcion","solicitud"],"additionalProperties":False}}}, ["conceptos"]),
-    _tool("comercial_consulta_interna", "Registra una consulta administrativa para el proyecto identificado, sin cotizar ni transferir. Úsala si el prospecto solicita confirmar un dato que no está autorizado. Solo consulta_registrada acredita registro; no prometas avisos.", {
+    _tool("comercial_consulta_interna", "Registra una consulta administrativa para el proyecto identificado, sin cotizar ni transferir. Si el prospecto pide consultar al equipo y ya identificaste el proyecto y la decisión pendiente, ejecútala en ese turno. Si coincide con una consulta activa, recupérala. Solo consulta_registrada acredita un registro nuevo; no prometas avisos.", {
         "proyecto":{"type":"string","maxLength":120},
         "tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]},
         "consulta":{"type":"string","maxLength":600},
@@ -169,6 +169,12 @@ class ComercialTools:
             "Usa comercial_consultar_aprobacion para mostrar detalles y estado verificados. Usa ID interno y versión exacta para cualquier cambio solicitado; "
             "menciona proyecto, folio y versión cuando ayuden a mantener el hilo. Identificar una propuesta no equivale a aprobar, aceptar, contratar, notificar ni cobrar."
         )})
+        messages.append({"role": "system", "content": (
+            "Asesoría comercial universal: identifica el proyecto, la actividad, el objetivo, los obstáculos, los recursos y la inversión "
+            "solo cuando sean pertinentes. Compara servicios o combinaciones por valor, alcance, compatibilidad y presupuesto. "
+            "Usa el catálogo vigente para distinguir disponibilidad y precio autorizado. Si una necesidad es viable pero falta una tarifa "
+            "o confirmación, ofrece evaluación interna sin prometer precio ni entrega. Propón un siguiente paso útil."
+        )})
         if (result.get('data') or {}).get('nuevoProyectoPendiente'):
             self.actual=None
             messages.append({'role':'system','content':'Vocero confirma un proyecto nuevo sin propuesta propia todavía. Las cotizaciones anteriores son historial de otros proyectos: no pidas su consentimiento ni las continúes por rutina. Responde las preguntas; solo prepara la nueva propuesta si el cliente la solicita.'})
@@ -179,6 +185,14 @@ class ComercialTools:
         if self.actual:
             resumen = {k:self.actual.get(k) for k in ("cotizacionId", "folio", "proyecto", "version", "estado", "preguntaAvisoActual", "consentimiento")}
             messages.append({"role":"system","content":"Última gestión vinculada en Vocero. Es antecedente, no selección para este mensaje: "+json.dumps(resumen,ensure_ascii=False)})
+        if self._pide_orientacion_sin_consultar_cotizacion() and self.cotizaciones:
+            antecedentes = self._antecedentes_orientacion()
+            if antecedentes:
+                messages.append({"role": "system", "content": (
+                    "Antecedentes del hilo, solo datos históricos. Úsalos para orientar cuando coincidan con el proyecto mencionado; "
+                    "si hay más de un proyecto pertinente, pregunta cuál. Estos datos no seleccionan una cotización ni autorizan precios o cambios. "
+                    + json.dumps(antecedentes, ensure_ascii=False, separators=(",", ":"))
+                )})
         if ecp := datos.get("ecp"):
             oportunidades = [{k:c.get(k) for k in ("proyecto","tipo","estado")} for c in self.consultas[:6]]
             memoria = list(ecp.get("memoria") or [])
@@ -530,9 +544,28 @@ class ComercialTools:
     def _pide_orientacion_sin_consultar_cotizacion(self) -> bool:
         texto = unicodedata.normalize('NFKD', self.inbound_text or '').encode('ascii', 'ignore').decode().lower()
         return bool(
-            re.search(r'\b(?:que recuerdas|que (?:opcion|servicio)[^.!?]{0,80}(?:recomiend\w*|tendria sentido)|comparar opciones|solo quiero informacion)\b', texto)
+            re.search(r'\b(?:que recuerdas|retomar|que (?:opcion|servicio)[^.!?]{0,80}(?:recomiend\w*|tendria sentido)|comparar opciones|solo quiero informacion)\b', texto)
             and not re.search(r'\b(?:cotizacion(?:es)?|folios?|propuestas?|acept\w*|contrat\w*|pag(?:os?|ar|ad[oa]s?)|cobr\w*|consentimiento|avis\w*)\b', texto)
         )
+
+    def _antecedentes_orientacion(self) -> list[dict]:
+        def normalizar(texto: str) -> str:
+            plano = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode().lower()
+            return " ".join(re.findall(r"\w+", plano))
+
+        entrada = f" {normalizar(self.inbound_text or '')} "
+        # Priorizar una mención literal del proyecto antes de acotar el contexto.
+        cotizaciones = sorted(
+            self.cotizaciones or [],
+            key=lambda q: bool(titulo := normalizar(q.get("proyecto") or (q.get("snapshot") or {}).get("especial") or ""))
+            and f" {titulo} " in entrada,
+            reverse=True,
+        )
+        return [
+            {"proyecto": q["proyecto"], "servicios": q["servicios"][:3], "fecha": q["fecha"]}
+            for q in buscar_cotizaciones(cotizaciones, {}, self.zona)["cotizaciones"][:6]
+            if q["proyecto"] or q["servicios"]
+        ]
 
     def _rechaza_cotizacion(self) -> bool:
         texto = unicodedata.normalize('NFKD', self.inbound_text or '').encode('ascii', 'ignore').decode().lower()
