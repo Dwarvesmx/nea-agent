@@ -1,3 +1,4 @@
+import json
 import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
@@ -175,6 +176,65 @@ async def test_recibo_seguimiento_prevalece_sobre_error_previo():
     runtime.seguimiento_confirmado = True
     respuesta = await runtime.finalizar("Quedó registrada tu solicitud.")
     assert "Registré tu solicitud de seguimiento" in respuesta and "propuesta" not in respuesta
+
+
+async def test_memoria_envia_hecho_literal_aunque_una_interpretacion_exceda_el_contrato(respx_mock):
+    crm = CrmClient("http://crm.test", "synthetic-key")
+    try:
+        post = respx_mock.post("http://crm.test/api/bot/comercial").respond(
+            200, json={"resultadoNegocio": "memoria_actualizada"}
+        )
+        runtime = ComercialTools(crm, "hilo", "d", "m", enabled=True,
+                                 inbound_text="Anoto las citas de mano")
+        runtime.ecp_disponible = True
+        evidencia = "Anoto las citas de mano"
+        resultado = await runtime.execute("comercial_memoria", {"datos": [
+            {"campo": "recursos", "clase": "hecho_cliente", "evidencia": evidencia},
+            {"campo": "interes", "clase": "interpretacion", "evidencia": evidencia, "valor": "Interés " * 24},
+            {"campo": "preferencia", "clase": "hecho_cliente", "evidencia": "No cotizar."},
+            {"campo": "preferencia", "clase": "hecho_cliente", "evidencia": "Avisar por WhatsApp."},
+        ]}, "tc-memoria")
+        assert resultado["ok"]
+        assert json.loads(post.calls[0].request.content)["datos"] == [
+            {"campo": "recursos", "clase": "hecho_cliente", "evidencia": evidencia, "valor": evidencia},
+        ]
+    finally:
+        await crm.aclose()
+
+
+async def test_version_historica_no_bloquea_consulta_independiente(respx_mock):
+    crm = CrmClient("http://crm.test", "synthetic-key")
+    try:
+        post = respx_mock.post("http://crm.test/api/bot/comercial").respond(200, json={
+            "consultaId": "consulta", "proyecto": "Integración", "estado": "pendiente",
+            "resultadoNegocio": "consulta_registrada", "seguimientoSolicitado": True,
+        })
+        runtime = ComercialTools(crm, "hilo", "d", "m", enabled=True,
+                                 inbound_text="Revisa el alcance anterior. Por separado consulta por la integración.")
+        runtime.version_historica_consultada = True
+        consulta = await runtime.execute("comercial_consulta_interna", {
+            "proyecto": "Integración", "tipo": "disponibilidad",
+            "consulta": "Confirmar disponibilidad de integración",
+        }, "tc-consulta")
+        assert consulta["ok"]
+        assert post.call_count == 1
+        assert "permiso" in runtime.respaldo_cuota()
+    finally:
+        await crm.aclose()
+
+
+async def test_permiso_de_consulta_confirmado_no_repite_escritura_ni_se_confunde_con_cotizacion():
+    runtime = ComercialTools(None, "hilo", "d", "m", enabled=True)
+    runtime.consulta_interna = {"consultaId": "consulta", "seguimientoSolicitado": True}
+    resultado = await runtime.execute("comercial_consulta_seguimiento", {"consultaId": "consulta"}, "tc")
+    assert resultado["ok"]
+    assert resultado["data"]["reutilizado"] is True
+    assert not (await runtime.execute("comercial_consulta_seguimiento", {"consultaId": "otra"}, "tc2"))["ok"]
+    texto = "Tu permiso de aviso quedó registrado. Tu solicitud quedó registrada para revisión."
+    assert runtime.respuesta_verificada(texto) == texto
+    assert "no quedó autorizado" in runtime.respuesta_verificada("El consentimiento de la cotización quedó registrado.")
+    runtime.inbound_text = "¿Se confirmó mi pago?"
+    assert "no está confirmado" in runtime.respuesta_verificada("El pago quedó confirmado.")
 
 
 def test_presupuesto_del_cliente_no_se_confunde_con_precio():

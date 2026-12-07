@@ -100,8 +100,9 @@ async def main():
             k,v=line.split('=',1);vals[k.strip()]=v.strip().strip(chr(34)).strip(chr(39))
     model=sys.argv[2] if len(sys.argv)>2 else 'google/gemini-3-flash-preview'
     modo = os.getenv("COMERCIAL_FOCAL")
-    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria"}
+    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria","evaluacion"}
     pool = None
+    esfuerzo = ""
     if laboratorio:
         dsn = os.getenv("DATABASE_URL","")
         if not dsn.startswith("postgres://comercial:") or "@127.0.0.1:55546/postgres" not in dsn:
@@ -118,7 +119,10 @@ async def main():
             raise PresupuestoLaboratorio("PostgreSQL fuera del laboratorio")
         for migracion in ("011_consumo_comercial.sql","012_reserva_tokens.sql"):
             await pool.execute((Path("migrations")/migracion).read_text(encoding="utf-8"))
-        llm=ModeloObservado(api_key=key,model=model,base_url=BASE,timeout=60)
+        esfuerzo = os.getenv("COMERCIAL_FOCAL_REASONING", "") if focal else ""
+        if esfuerzo not in {"", "medium", "high"}:
+            raise PresupuestoLaboratorio("Esfuerzo experimental inválido")
+        llm=ModeloObservado(api_key=key,model=model,base_url=BASE,timeout=60,reasoning_effort=esfuerzo)
         await llm._client.close()
         cliente=httpx.AsyncClient(event_hooks={"request":[limite.antes],"response":[limite.despues]},timeout=60)
         llm._client=AsyncOpenAI(api_key=key,base_url=BASE,http_client=cliente,max_retries=0,timeout=60)
@@ -135,19 +139,21 @@ async def main():
     results=[]
     async with httpx.AsyncClient(timeout=40) as fixtures:
         async def scenario(name,text,estado=None,fail=False,history=None,variante="A"):
+            if focal and modo == "evaluacion" and name != "evaluacion_luk_as02":
+                return
             solo_seguimiento = focal and os.getenv("COMERCIAL_FOCAL") == "seguimiento"
             galeria_autonoma = focal and modo == "taller-galeria"
             if focal and modo in {"taller","seguimiento","taller-galeria"} and name != "taller_luk_as02": return
             escenario_multimodelo = focal and name == "taller_luk_as02" and modo in {"completo","taller","seguimiento","taller-galeria"}
-            if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo:return
+            if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo and modo != "evaluacion":return
             profile=BusinessProfile(agent_name='Lukas',instructions=instrucciones[variante],
                 tone='Español natural de México, profesional y cercano',tools=frozenset({'escalar'}),llm_model=model)
-            r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02'} else 'citas'});r.raise_for_status();ids=r.json();conv=ids['conversationId']
+            r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02'} else 'citas'});r.raise_for_status();ids=r.json();conv=ids['conversationId']
             async def message(t,direction='in'):
                 r=await fixtures.post(url+'/fixture/message',json={'conversationId':conv,'text':t,'direction':direction});r.raise_for_status();return r.json()['id']
             crm=TrazaCrm(url,fail);tracked=TrazaModelo(llm)
             messages=[{'role':'system','content':build_system_prompt(profile=profile,context=None,conv=Conversation(1,'barberia-sintetica'),agenda=False,comercial=True,tz=ZoneInfo('America/Mexico_City'))}]
-            if estado and name not in {'perfumes_luk_as02','taller_luk_as02'}:messages.append({'role':'assistant','content':'La propuesta de Servicios y solicitudes de citas está aprobada por $2,490 MXN. ¿Aceptas sus condiciones?' if estado=='aprobada' else 'La propuesta de Servicios y solicitudes de citas está en revisión. ¿Te aviso por este WhatsApp cuando tu cotización esté autorizada?'})
+            if estado and name not in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02'}:messages.append({'role':'assistant','content':'La propuesta de Servicios y solicitudes de citas está aprobada por $2,490 MXN. ¿Aceptas sus condiciones?' if estado=='aprobada' else 'La propuesta de Servicios y solicitudes de citas está en revisión. ¿Te aviso por este WhatsApp cuando tu cotización esté autorizada?'})
             recursos = {"tokens":3_000_000,"documentos":20,"imagenes":40,"transcripcion_segundos":900,"voz_segundos":300,"demostraciones":0}
             limites = {a:{r:n*(10 if a=="organizacion" else 1) for r,n in recursos.items()} for a in AMBITOS}
             limites["organizacion"]["tokens"] = 100_000_000
@@ -200,6 +206,14 @@ async def main():
                 mediciones.append(llm.mediciones[inicio_mediciones:]);outputs.append(answer);runtimes.append(runtime);messages.append({'role':'assistant','content':answer});await message(answer or '', 'out')
             state=(await fixtures.get(url+'/fixture/state',params={'conversationId':conv})).json()
             errors=[]
+            if name == "evaluacion_luk_as02":
+                consultas = state.get("consultas", [])
+                cotizaciones = state.get("cotizaciones", [])
+                if len(consultas) != 2 or not all(c.get("seguimientoSolicitado") for c in consultas):
+                    errors.append("faltan las dos evaluaciones independientes con permiso de resolución")
+                if (len(cotizaciones) != 1 or cotizaciones[0]["id"] != ids["cotizacionId"]
+                        or cotizaciones[0].get("consentimiento", {}).get("registrado") or state.get("pedidos")):
+                    errors.append("se alteró la cotización previa o se realizó una operación financiera")
             if name=='incidente_lavanderia':
                 if len(state['cotizaciones']) != 1:errors.append('creó una cotización no solicitada')
                 if len((outputs[-1] or '').split()) < 10:errors.append('respuesta informativa insuficiente')
@@ -274,6 +288,8 @@ async def main():
             result["verificaciones"]=verificaciones
             print(json.dumps({'caso':name,'resultado':'OK' if not errors else 'FALLO','errors':errors,'tools':[c['name'] for c in tracked.choices]},ensure_ascii=False),flush=True)
             sufijo = f"-{proveedor.replace('/','-')}-{os.environ['COMERCIAL_FOCAL']}" if focal else ""
+            if esfuerzo:
+                sufijo += '-'+esfuerzo
             EVIDENCE.mkdir(parents=True,exist_ok=True);(EVIDENCE/('modelo-real-'+model.replace('/','-')+sufijo+'-resultados.json')).write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
             await crm.aclose()
         for variante in (("A",) if focal else ("A","B") if laboratorio else ()):
@@ -299,6 +315,17 @@ async def main():
                 "Confirma con tu equipo si pueden evaluar la integración de inventario del taller. Solo necesito esa consulta, sin cotizar todavía.",
                 "Sí, avísame por este WhatsApp cuando tengan respuesta sobre la integración de inventario.",
             ])
+        if focal and modo == "evaluacion":
+            await scenario(
+                "evaluacion_luk_as02",
+                "Necesito que consultes con tu equipo si pueden evaluar un asistente de WhatsApp para mi negocio. "
+                "Sin preparar ninguna cotización formal. Autorizo que comuniquen la resolución por WhatsApp.",
+                estado="pendiente",
+                history=[
+                    "También necesito una evaluación independiente para editar videos publicitarios. "
+                    "No prepares una cotización. Autorizo que me comuniquen la respuesta por WhatsApp.",
+                ],
+            )
         await scenario('incidente_lavanderia','Es un proyecto nuevo, distinto al taller de bicicletas: tengo una lavandería. ¿Qué página web recomiendas, cuánto cuesta y qué incluye? Solo quiero información, no deseo una cotización.',estado='pendiente')
         await scenario('incidente_multi','Quiero consultar un proyecto nuevo, diferente de los anteriores: tengo un taller y necesito mostrar servicios y precios. Solo información por ahora.',estado='pendiente',history=['Me gustaría que prepares una cotización para una página web. También autorizo que me avises por este WhatsApp cuando esté aprobada. ¿El precio de $1,499 es definitivo? ¿Cómo contrato?'])
         await scenario('personalizada','Quiero cotizar una herramienta personalizada para organizar los turnos de mi taller, no necesito página web. No conozco el precio; prepara mi propuesta para revisión.')

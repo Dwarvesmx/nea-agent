@@ -48,6 +48,20 @@ async def test_llm_agotado_silencio_mas_handoff_error(ctx, client, respx_mock):
     assert body["reason"] == "error"
 
 
+async def test_turno_comercial_con_llm_agotado_responde_sin_pausar_ia(ctx, client, respx_mock, monkeypatch):
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    routes = mock_crm_basics(respx_mock)
+    respx_mock.get(url__regex=r".*/api/bot/comercial(?:\?.*)?$").mock(
+        return_value=httpx.Response(200, json={"cotizaciones": []})
+    )
+    ctx.llm.raise_exc = LlmExhausted("proveedor caído")
+
+    await despachar(client, ctx, text="Quiero explorar alternativas para mi negocio", esperar=True)
+
+    assert routes["messages"].call_count == 1
+    assert routes["handoff"].call_count == 0
+
+
 async def test_turno_programa_seguimiento(ctx, client, respx_mock):
     mock_crm_basics(respx_mock)
     await despachar(client, ctx, text="hola")

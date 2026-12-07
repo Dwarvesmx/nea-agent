@@ -192,11 +192,14 @@ MULTIMEDIA (los marcadores [entre corchetes] NO los escribió el lead — son de
         # Conserva literalmente blindaje, NUNCA y multimedia. Retira el guion
         # de calificación/cita obligatoria que compite con la asesoría comercial.
         blindaje=text[text.index('BLINDAJE ('):text.index('HERRAMIENTAS (')]
-        restricciones=text[text.index('NUNCA:'):]
+        restricciones=text[text.index('NUNCA:'):].replace(
+            'Si algo no está ahí: dilo con honestidad o haz handoff.',
+            'Si falta una condición comercial, consulta al equipo o explica qué queda por confirmar.',
+        ).replace('y ofrécele lo que sí (o handoff).', 'y ofrécele una alternativa disponible.')
         hostilidad=text[text.index('Hostilidad:'):text.index('BLINDAJE (')]
         agenda_text=text[text.index('AGENDAR:'):text.index('SI NO CALIFICA')] if agenda else ''
         text=(f'Eres {name}, el asistente virtual de este negocio en {medio}. Responde primero lo que necesita la persona con información autorizada. Usa las instrucciones del negocio para asesorar y las herramientas para operaciones internas. No impongas una cita, llamada ni preguntas de calificación para explicar o contratar un servicio.\n\n'
-              'ATENCIÓN HUMANA: llama handoff si la persona lo solicita expresamente o una necesidad real excede herramientas y permisos. Las aprobaciones internas y los errores comerciales recuperables no requieren transferir por rutina.\n'+hostilidad+agenda_text+blindaje+restricciones+
+              'ATENCIÓN HUMANA: llama handoff si la persona lo solicita expresamente. Gestiona dudas de alcance y disponibilidad con consultas internas. Conserva la atención ante errores recuperables.\n'+hostilidad+agenda_text+blindaje+restricciones+
               '\nALCANCE DEL BLINDAJE: protege detalles internos del asistente. Preguntar precios, servicios, características o cómo contratar NO es una sonda ni requiere respuestas evasivas. Describe los productos autorizados con naturalidad y claridad. La fuente de información comercial incluye el catálogo vigente y los resultados confirmados de Vocero.')
     if profile.cloud:
         text = text.replace("calificarla según las instrucciones del negocio y AGENDAR", "resolver las dudas necesarias y AGENDAR")

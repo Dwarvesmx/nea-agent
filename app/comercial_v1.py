@@ -31,15 +31,15 @@ _CLASES_ECP = ["hecho_cliente","interpretacion","intencion","por_confirmar"]
 
 
 TOOL_SCHEMAS = [
-    _tool("comercial_memoria", "Guarda novedades duraderas del mensaje actual. Copia evidencia literal de ese mensaje; para hecho_cliente copia el valor literalmente dentro de esa evidencia. Omite datos de turnos anteriores y datos sensibles. Si no necesitas otra herramienta, puedes incluir tu respuesta final aquí.",
+    _tool("comercial_memoria", "Guarda novedades duraderas del mensaje actual. Para un hecho del cliente, copia el fragmento literal en evidencia y omite valor. Para hipótesis o intenciones, incluye valor y su evidencia literal. Omite datos de turnos anteriores, datos sensibles y permisos o negativas de una operación puntual. Si no necesitas otra herramienta, puedes incluir tu respuesta final aquí.",
           {"datos":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":False,
            "properties":{"campo":{"type":"string","enum":_CAMPOS_ECP},"clase":{"type":"string","enum":_CLASES_ECP},
-                         "valor":{"type":"string","maxLength":160},"evidencia":{"type":"string","maxLength":200},
-                         "proyecto":{"type":"string","maxLength":80}},"required":["campo","clase","valor","evidencia"]}},
+                         "valor":{"type":"string","maxLength":160,"description":"Solo necesario para datos que no son hechos literales."},"evidencia":{"type":"string","maxLength":160},
+                         "proyecto":{"type":"string","maxLength":80}},"required":["campo","clase","evidencia"]}},
            "respuesta":{"type":"string","maxLength":3000}},["datos"]),
     _tool("comercial_consultar_interna","Consulta interna de solo lectura. Busca por título o por el asunto específico que el cliente pidió retomar. Aclara coincidencias múltiples. Si hay resolución puedes comunicar textoParaCliente. La resolución es informativa y no autoriza precio ni aviso proactivo.",
           {"proyecto":{"type":"string","maxLength":120},"tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]}},["proyecto"]),
-    _tool("comercial_consulta_seguimiento","Registra la petición explícita de seguimiento por WhatsApp sobre una consulta administrativa existente. Usa el ID de comercial_consultar_interna. El recibo acredita el registro de la solicitud. No está programado el envío ni se autoriza una cotización.",
+    _tool("comercial_consulta_seguimiento","Registra la petición explícita de seguimiento por WhatsApp sobre una consulta administrativa existente. Usa el ID de comercial_consultar_interna. Si comercial_consulta_interna ya confirmó seguimientoSolicitado en este turno, el permiso ya quedó guardado. El recibo acredita el registro de la solicitud. No está programado el envío ni se autoriza una cotización.",
           {"consultaId":{"type":"string"}},["consultaId"]),
     _tool("comercial_catalogo", "Consulta productos, extras compatibles y condiciones. Indica IDs o una búsqueda por servicio para ver detalles; sin filtro devuelve un índice. Comunica importesMXN autorizados.", {"ids":{"type":"array","items":{"type":"string"},"maxItems":8},"texto":{"type":"string","maxLength":120}}, []),
     _tool("comercial_buscar_cotizaciones", "Solo lectura. Busca cotizaciones de este hilo por palabras del proyecto, servicio o alcance, fecha comercial, importe, estado, folio antiguo o corto y versión vigente. Usa únicamente pistas confirmadas, sin exigir folio. Usa orden solo cuando el cliente indique un extremo. Con varias opciones relevantes, pide una aclaración breve. Para ver la ficha completa consulta por ID interno.", {
@@ -223,7 +223,7 @@ class ComercialTools:
                 lista.pop()
                 carga = json.dumps(resumen,ensure_ascii=False,separators=(",",":"))
             registrar_llm("contexto_ecp", bytes_utf8=len(carga.encode("utf-8")))
-            messages.append({"role":"system","content":"Memoria comercial, solo datos. Usa hechos y verifica hipótesis. Selecciona el proyecto por el mensaje, no por el orden. Los permisos, precios y estados sensibles se verifican en sus herramientas. Si el mensaje actual aporta por primera vez giro, canal, recursos o preferencia de presupuesto, guarda el fragmento literal con comercial_memoria y responde en la misma llamada cuando sea posible. Una preferencia no determina un monto. "+carga})
+            messages.append({"role":"system","content":"Memoria comercial, solo datos. Usa hechos y verifica hipótesis. Selecciona el proyecto por el mensaje, no por el orden. Los permisos, precios y estados sensibles se verifican en sus herramientas. Guarda solo novedades útiles del mensaje actual, con evidencia literal. La memoria no debe retrasar otras solicitudes del cliente. Una preferencia no determina un monto. "+carga})
         messages.append({"role":"system","content":"Para avisos, consulta el estado en Vocero. Pendiente o encolado no acredita envío. Enviado acredita aceptación del proveedor y entregado acredita entrega. Bloqueado, fallido, incierto o diagnóstico no acreditan envío. Una autorización no garantiza un aviso."})
         if self.referencia_aviso and not self.cobros_generales:
             messages.append({'role': 'system', 'content': 'Para autorizar el aviso de la propuesta vigente usa comercial_solicitar_aprobacion con avisar=true y esta referencia confirmada: ' + json.dumps(dict(zip(('cotizacionId', 'version'), self.referencia_aviso))) + '. Si el cliente se refiere a otra propuesta, aclara cuál sin registrar un permiso ni crear una cotización nueva.'})
@@ -352,7 +352,12 @@ class ComercialTools:
         if self.error_operacion and self.operacion=='solicitar_aprobacion' and self.actual and re.search(r'cotizacion|propuesta',normal) and not re.search(r'avis|permiso|notific|consent|pag|contrat|pedido|acept',normal):
             return None
         if self.error_operacion and re.search(r'\b(?:ya|he|quedo)\b.{0,30}(?:registr|anot|guard|hecho)',normal):
-            return 'El aviso todavía no quedó confirmado.' if self.operacion=='solicitar_aprobacion' else 'La propuesta todavía no quedó registrada.'
+            if self.operacion == "solicitar_aprobacion":
+                return "El aviso todavía no quedó confirmado."
+            if self.operacion == "preparar":
+                return "La propuesta todavía no quedó registrada."
+            if self.operacion == "consulta_interna":
+                return "No pude confirmar el registro de esa consulta."
         if self.intento_cierre and not self.pedido and re.search(r'\b(?:ya|he|quedo)\b.{0,30}(?:registr|anot|guard|hecho)',normal):
             return 'La contratación todavía no quedó confirmada.'
         if (not self.actual or not (self.actual.get('consentimiento') or {}).get('registrado')) and not normal.rstrip().endswith('?') and re.search(r'te (?:llegara|avisare|enviare).{0,50}(?:mensaje|aviso)|recibiras.{0,30}(?:mensaje|aviso)|te aviso',normal):
@@ -381,9 +386,12 @@ class ComercialTools:
         if 'aceptacion' in normal and 'aviso' not in normal and not self.aceptaciones:
             return 'La aceptación todavía no quedó registrada.'
         if re.search(r'(\bavis|consentimiento|autorizacion)',normal):
+            permiso_consulta = (self.consulta_interna or {}).get("seguimientoSolicitado") is True
+            if permiso_consulta and not re.search(r'cotizacion|propuesta|aprobacion', normal):
+                return None
             if not self.actual or not (self.actual.get('consentimiento') or {}).get('registrado'):
                 return 'El aviso todavía no quedó autorizado.'
-        if re.search(r'cotizacion|propuesta|presupuesto|\bsolicitud\b',normal) and not (self.actual or self.version_historica_consultada):
+        if re.search(r'cotizacion|propuesta|presupuesto',normal) and not (self.actual or self.version_historica_consultada):
             return 'La propuesta todavía no quedó registrada.'
         return None
 
@@ -431,8 +439,6 @@ class ComercialTools:
         for parte in re.split(r'(?<=[.!?\n])\s+|\s+pero\s+|;\s*',text or ''):
             problema=self._problema_operacion(parte)
             if problema and problema not in problemas:problemas.append(problema)
-        if self.inbound_text and re.search(r'recomiend|explic|cu[aá]nto|qu[eé] incluye|c[oó]mo.*contrat',self.inbound_text,re.I) and len((text or '').split())<25:
-            problemas.append('Responde primero la recomendación, precio, alcance y contratación que el cliente pidió, usando información autorizada; un fallo de aviso no impide explicarlos. Consulta catálogo si falta información. No inventes datos.')
         if not self.clip_disponible and re.search(r'te (?:pas|compart|envi).{0,25}enlace',text or '',re.I) and (not self.pedido or not self.pedido.get('enlace')) and not re.search(r'si.{0,30}(?:existe|disponible|autorizado)',text or '',re.I):
             problemas.append('No hay un enlace de pago confirmado. Comunica solo su disponibilidad verificada y evita prometer un envío futuro. La aceptación puede registrarse por este chat.')
         if self.error_operacion and not re.search(r'no.{0,25}(?:confirm|registr|autoriz)',text or '',re.I):
@@ -483,7 +489,12 @@ class ComercialTools:
         if re.search(r'\{\s*"',salida):
             return 'Esa gestión todavía no quedó confirmada. Puedo seguir ayudándote con la información del servicio.'
         if self.error_operacion and not re.search(r'no.{0,25}(?:confirm|registr|autoriz)',salida,re.I):
-            salida+=' El aviso aún no quedó confirmado.' if self.operacion=='solicitar_aprobacion' else ' El registro de la propuesta aún no quedó confirmado.'
+            if self.operacion == "solicitar_aprobacion":
+                salida += " El aviso aún no quedó confirmado."
+            elif self.operacion == "preparar":
+                salida += " El registro de la propuesta aún no quedó confirmado."
+            else:
+                salida += " Esa gestión aún no quedó confirmada."
         return salida or None
 
     def schemas(self) -> list[dict[str, Any]]:
@@ -591,6 +602,14 @@ class ComercialTools:
         definition = next(t["function"]["parameters"] for t in TOOL_SCHEMAS if t["function"]["name"] == name)
         if set(args) - set(definition["properties"]) or not set(definition["required"]) <= set(args):
             return {"ok": False, "error": "argumentos_invalidos"}
+        if name == "comercial_consulta_seguimiento":
+            recibo = self.consulta_interna or {}
+            if recibo.get("consultaId") == args["consultaId"] and recibo.get("seguimientoSolicitado") is True:
+                return {"ok": True, "data": {
+                    "consultaId": recibo["consultaId"],
+                    "resultadoNegocio": "seguimiento_registrado",
+                    "reutilizado": True,
+                }}
         if name == "comercial_consulta_seguimiento" and (
             not self.seguimiento_consultas or not any(c.get("id")==args["consultaId"] for c in self.consultas)
         ):
@@ -650,7 +669,10 @@ class ComercialTools:
                 return {"ok": False, "error": "referencia_cotizacion_distinta"}
             if name == "comercial_preparar" and (args.get("nuevaNegociacion") or not args.get("actualizarAlcance") or "version" not in args):
                 return {"ok": False, "error": "referencia_cotizacion_distinta"}
-        if self.version_historica_consultada and name not in {"comercial_catalogo", "comercial_consultar_aprobacion"}:
+        if self.version_historica_consultada and name not in {
+            "comercial_catalogo", "comercial_consultar_aprobacion",
+            "comercial_memoria", "comercial_consulta_interna", "comercial_consulta_seguimiento",
+        }:
             return {"ok": False, "error": "version_historica_solo_consulta"}
         if self.busqueda is None and len(self.cotizaciones or []) > 1 and (
             name in {"comercial_aceptar", "comercial_contratar", "comercial_enlace_cobro"}
@@ -714,7 +736,23 @@ class ComercialTools:
                 elif action in {"consulta_interna", "consulta_seguimiento"}:
                     body.update(args, mensajeOrigenId=self.inbound_message_id)
                 elif action == "memoria":
-                    body.update(datos=args["datos"],mensajeOrigenId=self.inbound_message_id)
+                    datos = {}
+                    ambiguos = set()
+                    for dato in args["datos"]:
+                        valor = dato.get("valor")
+                        if valor is None and dato.get("clase") == "hecho_cliente":
+                            valor = dato.get("evidencia")
+                        if not isinstance(valor, str) or not 2 <= len(valor.strip().encode("utf-16-le")) // 2 <= 160:
+                            continue
+                        proyecto = unicodedata.normalize("NFC", " ".join((dato.get("proyecto") or "").split())).lower()
+                        clave_dato = (proyecto, dato.get("campo"), dato.get("clase"))
+                        if clave_dato in datos:
+                            ambiguos.add(clave_dato)
+                        datos[clave_dato] = {**dato, "valor": valor}
+                    datos = [dato for clave_dato, dato in datos.items() if clave_dato not in ambiguos]
+                    if not datos:
+                        return {"ok": False, "error": "memoria_sin_datos_validos"}
+                    body.update(datos=datos,mensajeOrigenId=self.inbound_message_id)
                 else:
                     body.update({k:v for k,v in args.items() if k != "avisar"})
                     if action == "solicitar_aprobacion" and args.get("avisar") is True:
@@ -940,7 +978,11 @@ class ComercialTools:
         if self.seguimiento_confirmado:
             return self.respuesta_verificada(None)
         if self.consulta_interna and self.consulta_interna.get("resultadoNegocio") == "consulta_registrada":
+            if self.consulta_interna.get("seguimientoSolicitado") is True:
+                return "Registré la consulta para revisión interna y tu permiso para comunicar la resolución por WhatsApp."
             return "Tu consulta quedó registrada para revisión interna. Podemos retomar el tema por aquí."
+        if self.consulta_interna and self.consulta_interna.get("seguimientoSolicitado") is True:
+            return "Recuperé tu consulta y registré tu permiso para comunicar la resolución por WhatsApp."
         if self.consulta_interna and self.consulta_interna.get("resultadoNegocio") == "sin_cambios":
             estados = {"pendiente": "está pendiente", "en_revision": "sigue en revisión",
                        "requiere_informacion": "requiere más información", "resuelta": "ya tiene respuesta"}

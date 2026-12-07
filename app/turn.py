@@ -519,21 +519,23 @@ async def run_turn(
                 conv.id, phase="cerrada", followup_due_at=None
             )
             return
-        runtime.handoff_reason = runtime.handoff_reason or "error"
-        final_text = await runtime.comercial_respuesta(None) or "Recibí tu mensaje. Por el momento no pude responder a tu solicitud."
+        final_text = runtime.respaldo_comercial()
 
-    # Última red antes de enviar: el modelo repitió un mensaje que el lead ya
-    # tiene, o escribió una nota para sí mismo. Se le pide UNA vez más; si
-    # vuelve a salir mal, silencio + handoff error, igual que un LLM caído.
+    # En el turno comercial, una reparación de redacción conserva los recibos
+    # y nunca vuelve a habilitar herramientas.
     previos = [m.content for m in recientes if m.role == "assistant"]
-    motivo = None if cuota_bloqueada or runtime.demo_offer or runtime.comercial_oferta_externa else _respuesta_invalida(final_text, previos)
+    motivo = None if cuota_bloqueada or runtime.demo_offer or runtime.comercial_oferta_externa else _respuesta_invalida(final_text, [] if runtime.comercial_tools() else previos)
     if motivo is not None:
         logger.warning("turno %s: la respuesta %s — pido otra", identity, motivo)
         messages.append({"role": "assistant", "content": final_text})
         messages.append({"role": "system", "content": CORRIGE_RESPUESTA.format(motivo=motivo)})
         llm_error = None
         try:
-            final_text = await _tool_loop(ctx, messages, runtime)
+            if runtime.comercial_tools():
+                correccion = await ctx.llm.complete(messages, tools=None)
+                final_text = await runtime.comercial_respuesta(correccion.content)
+            else:
+                final_text = await _tool_loop(ctx, messages, runtime)
         except ConsumoBloqueado:
             cuota_bloqueada = True
             final_text = runtime.respaldo_cuota()
@@ -541,17 +543,16 @@ async def run_turn(
             llm_error = exc
             registrar_llm("llm_solicita_pausa", correlation_id=exc.correlation_id, motivo="llm_exhausted")
             final_text = None
-        if not cuota_bloqueada and (final_text is None or _respuesta_invalida(final_text, previos)):
+        if not cuota_bloqueada and (final_text is None or _respuesta_invalida(final_text, [] if runtime.comercial_tools() else previos)):
             if not runtime.comercial_tools():
                 logger.error("turno %s: la segunda respuesta tampoco sirve — silencio + handoff error", identity)
                 await _safe_handoff(ctx, str(crm_conv_id), "error", turno, llm_error=llm_error)
                 await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
                 return
-            runtime.handoff_reason = runtime.handoff_reason or "error"
-            final_text = await runtime.comercial_respuesta(None)
+            final_text = runtime.respaldo_comercial()
     if (runtime.comercial_tools() and not runtime.comercial_oferta_externa
             and not runtime.routed_out and not (final_text or "").strip()):
-        final_text = "Recibí tu mensaje. Por el momento no pude responder a tu solicitud."
+        final_text = runtime.respaldo_comercial()
 
     # Backstop determinista: al tercer strike el handoff SUCEDE, lo haya
     # llamado el modelo o no (la regla de negocio no depende de su humor).
@@ -836,9 +837,10 @@ async def _tool_loop(
                 raise
             # Una respuesta vacía tras el error de función no elimina los datos
             # del servicio. Recupera una respuesta de texto sin repetir escrituras.
-            limpio=[m for m in messages if m.get('role')!='tool' and not m.get('tool_calls')]
-            limpio.append({'role':'system','content':recuperacion})
-            reply=await ctx.llm.complete(limpio,tools=None)
+            reply = await ctx.llm.complete(
+                [*messages, {"role": "system", "content": recuperacion}], tools=None
+            )
+            return await runtime.comercial_respuesta(reply.content)
         if not reply.tool_calls:
             observaciones=runtime.comercial_observaciones(reply.content)
             if observaciones and reparaciones_comerciales < 1:
