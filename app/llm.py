@@ -317,7 +317,7 @@ class OpenAiLlm:
         Es pegajoso a proposito -el soporte del modelo no cambia a media vida
         del proceso- y por organizacion, porque cada una tiene el suyo.
         """
-        if not self._extras_ok:
+        if not self._extras_ok or not isinstance(exc, APIStatusError) or exc.status_code not in (400, 422):
             return
         texto = str(exc).lower()
         if "reasoning" in texto or "provider" in texto:
@@ -415,6 +415,7 @@ class OpenAiLlm:
                 longitud_texto=len(reply.content) if texto_util and reply.content else 0,
                 herramientas=herramientas, categoria=categoria, agotado=agotado,
                 limite_salida=extra.get("max_tokens"),
+                esfuerzo_enviado=(extra.get("reasoning") or {}).get("effort"),
                 duracion_ms=round((monotonic() - inicio) * 1000),
             )
             if valida:

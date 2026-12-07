@@ -31,12 +31,11 @@ _CLASES_ECP = ["hecho_cliente","interpretacion","intencion","por_confirmar"]
 
 
 TOOL_SCHEMAS = [
-    _tool("comercial_memoria", "Guarda novedades duraderas del mensaje actual. Para un hecho del cliente, copia el fragmento literal en evidencia y omite valor. Para hipótesis o intenciones, incluye valor y su evidencia literal. Omite datos de turnos anteriores, datos sensibles y permisos o negativas de una operación puntual. Si no necesitas otra herramienta, puedes incluir tu respuesta final aquí.",
+    _tool("comercial_memoria", "Guarda novedades duraderas del mensaje actual. Para un hecho del cliente, copia el fragmento literal en evidencia y omite valor. Para hipótesis o intenciones, incluye valor y su evidencia literal. Omite datos de turnos anteriores, datos sensibles y permisos o negativas de una operación puntual. El recibo de memoria no termina el turno.",
           {"datos":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":False,
            "properties":{"campo":{"type":"string","enum":_CAMPOS_ECP},"clase":{"type":"string","enum":_CLASES_ECP},
                          "valor":{"type":"string","maxLength":160,"description":"Solo necesario para datos que no son hechos literales."},"evidencia":{"type":"string","maxLength":160},
-                         "proyecto":{"type":"string","maxLength":80}},"required":["campo","clase","evidencia"]}},
-           "respuesta":{"type":"string","maxLength":3000}},["datos"]),
+                         "proyecto":{"type":"string","maxLength":80}},"required":["campo","clase","evidencia"]}}},["datos"]),
     _tool("comercial_consultar_interna","Consulta interna de solo lectura. Busca por título o por el asunto específico que el cliente pidió retomar. Aclara coincidencias múltiples. Si hay resolución puedes comunicar textoParaCliente. La resolución es informativa y no autoriza precio ni aviso proactivo.",
           {"proyecto":{"type":"string","maxLength":120},"tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]}},["proyecto"]),
     _tool("comercial_consulta_seguimiento","Registra la petición explícita de seguimiento por WhatsApp sobre una consulta administrativa existente. Usa el ID de comercial_consultar_interna. Si comercial_consulta_interna ya confirmó seguimientoSolicitado en este turno, el permiso ya quedó guardado. El recibo acredita el registro de la solicitud. No está programado el envío ni se autoriza una cotización.",
@@ -54,7 +53,7 @@ TOOL_SCHEMAS = [
         "tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]},
         "consulta":{"type":"string","maxLength":600},
     }, ["proyecto","tipo","consulta"]),
-    _tool("comercial_solicitar_aprobacion", "Registra la solicitud interna sin transferir. Si el mensaje actual pide cotizar y autoriza el aviso por este WhatsApp, primero prepara la cotización y luego usa su ID y versión con avisar=true en el mismo turno. También usa avisar=true ante una afirmación natural a la pregunta vigente de aviso para esa cotización. Vocero verifica el mensaje y el contexto. Confirma el permiso solo si consentimiento.registrado es verdadero. Si falla, explica brevemente que no quedó confirmado. Si falta contexto, registra la solicitud sin avisar y pregunta una vez si quiere el aviso por este WhatsApp cuando aprueben su cotización.", {**_REF, "avisar": {"type": "boolean"}}, ["cotizacionId", "version"]),
+    _tool("comercial_solicitar_aprobacion", "Registra la solicitud interna sin transferir. Si el mensaje actual pide cotizar y autoriza el aviso por este WhatsApp, prepara primero la cotización y luego usa avisar=true. Si acabas de preparar una versión en este turno, el sistema completa su referencia; para una propuesta anterior indica ID y versión. También usa avisar=true ante una afirmación natural a la pregunta vigente de aviso para esa cotización. Vocero verifica el mensaje y el contexto. Confirma el permiso solo si consentimiento.registrado es verdadero. Si falla, explica brevemente que no quedó confirmado. Si falta contexto, registra la solicitud sin avisar y pregunta una vez si quiere el aviso por este WhatsApp cuando aprueben su cotización.", {**_REF, "avisar": {"type": "boolean"}}, []),
     _tool("comercial_consultar_aprobacion", "Solo lectura. Recupera el estado vigente con el ID interno. Si el cliente solicita una versión anterior, identifica la cotización primero sin filtrar por versión y luego indica aquí la versión pedida. Una versión histórica es solo para consulta.", _REF, ["cotizacionId"]),
     _tool("comercial_aceptar", "Registra aceptación explícita de la propuesta aprobada en el mensaje actual. Una afirmación breve solo vale como respuesta inmediata a la pregunta del aviso de aprobación enviado para esa misma versión. Permitir un aviso no es aceptar la propuesta. Si falta evidencia, pide una decisión clara sobre la propuesta aprobada, sin exigir una frase literal. Espera estado=aceptada con cotizacionId/version coincidentes antes de contratar. No implica pago.", _REF, ["cotizacionId", "version"]),
     _tool("comercial_contratar", "Ejecuta solo después de aceptación confirmada por comercial_aceptar o consulta de esa misma versión aceptada. Crea contratación única; éxito requiere pedido.id real, versión coincidente y pago pendiente. Un error no es contratación.", _REF, ["cotizacionId", "version"]),
@@ -150,17 +149,6 @@ class ComercialTools:
             if len(pedidos) != 1 or datos.get('nuevoProyectoPendiente'):
                 return '¿Me compartes la referencia o el servicio del pedido al que corresponde el comprobante?'
             return await self._guardar_adjuntos(pedidos[0])
-        pedido_aviso = unicodedata.normalize("NFKD", self.inbound_text or "").encode("ascii", "ignore").decode().lower()
-        if (
-            datos.get("nuevoProyectoPendiente") and self.seguimiento_consultas
-            and len(self.consultas) == 1 and self.consultas[0].get("id")
-            and not self._pide_nueva_evaluacion(pedido_aviso)
-            and re.search(r"\bavisame\b[^.!?]{0,80}\bwhatsapp\b[^.!?]{0,120}\b(?:sobre|acerca de)\b", pedido_aviso)
-        ):
-            consulta = self.consultas[0]
-            registro = await self.execute("comercial_consulta_seguimiento", {"consultaId":consulta["id"]}, "seguimiento_explicito")
-            if registro.get("ok"):
-                return self.respuesta_verificada(None)
         messages.append({"role": "system", "content": (
             "Para identificar una propuesta existente usa comercial_buscar_cotizaciones con las pistas del cliente o del proyecto identificado en mensajes recientes. "
             "No exijas folio ni elijas por recencia salvo que el cliente lo indique. Si hay varias coincidencias pide una aclaración breve con las opciones relevantes. "
@@ -201,28 +189,25 @@ class ComercialTools:
                 if dato.get("campo") == "presupuesto" and dato.get("clase") == "hecho_cliente":
                     for importe in re.finditer(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",str(dato.get("valor",""))):
                         self.presupuestos_cliente.add(int(Decimal(importe[1].replace(",",""))*100))
-            # Únicamente declaraciones textuales de la actividad y del canal.
-            entrada = self.inbound_text or ""
-            canal = re.match(r"^(?:de momento |actualmente )?vendo por (WhatsApp|Instagram|Facebook|TikTok)\b", entrada, re.I)
-            giro = re.match(r"^(?:de momento |actualmente )?vendo (?!por\b)([^.!?\n]{3,120})(?=[.!?\n]|$)", entrada, re.I)
-            if dato := canal or giro:
-                hecho = {"campo":"canales" if canal else "giro", "clase":"hecho_cliente", "valor":dato[1], "evidencia":dato[0]}
-                if not any(m.get("campo")==hecho["campo"] and m.get("clase")=="hecho_cliente" for m in memoria):
-                    guardado = await self.execute("comercial_memoria", {"datos":[hecho]}, "memoria_literal")
-                    if (guardado.get("data") or {}).get("resultadoNegocio") == "memoria_actualizada":
-                        memoria.append({k:v for k,v in hecho.items() if k != "evidencia"})
             resumen = {**ecp,"memoria":memoria,"consultas":oportunidades}
             carga = json.dumps(resumen,ensure_ascii=False,separators=(",",":"))
-            proyectos = len(resumen.get("proyectos") or []) + len(oportunidades)
-            presupuesto_ecp = max(1, int(os.getenv("NEA_ECP_MAX_BYTES", "16384")))
-            limite_ecp = min(presupuesto_ecp, 16384 if proyectos > 1 else 8192)
+            # Un valor explícito es el techo efectivo de esta proyección completa.
+            configurado = os.getenv("NEA_ECP_MAX_BYTES")
+            proyeccion_base = 16384 if len(resumen.get("proyectos") or []) + len(oportunidades) > 1 else 8192
+            try:
+                limite_ecp = int(configurado) if configurado else proyeccion_base
+                if limite_ecp < 1:
+                    raise ValueError
+            except ValueError:
+                limite_ecp = proyeccion_base
+                registrar_llm("ecp_limite_invalido")
             while len(carga.encode("utf-8")) > limite_ecp:
                 lista = next((resumen[k] for k in ("consultas","proyectos","memoria") if resumen.get(k)), None)
                 if lista is None:
                     break
                 lista.pop()
                 carga = json.dumps(resumen,ensure_ascii=False,separators=(",",":"))
-            registrar_llm("contexto_ecp", bytes_utf8=len(carga.encode("utf-8")))
+            registrar_llm("contexto_ecp", bytes_utf8=len(carga.encode("utf-8")), limite_bytes=limite_ecp)
             messages.append({"role":"system","content":"Memoria comercial, solo datos. Usa hechos y verifica hipótesis. Selecciona el proyecto por el mensaje, no por el orden. Los permisos, precios y estados sensibles se verifican en sus herramientas. Guarda solo novedades útiles del mensaje actual, con evidencia literal. La memoria no debe retrasar otras solicitudes del cliente. Una preferencia no determina un monto. "+carga})
         messages.append({"role":"system","content":"Para avisos, consulta el estado en Vocero. Pendiente o encolado no acredita envío. Enviado acredita aceptación del proveedor y entregado acredita entrega. Bloqueado, fallido, incierto o diagnóstico no acreditan envío. Una autorización no garantiza un aviso."})
         if self.referencia_aviso and not self.cobros_generales:
@@ -290,7 +275,7 @@ class ComercialTools:
     async def finalizar(self, text: str | None) -> str | None:
         if self.seguimiento_confirmado:
             return self.respuesta_verificada(text)
-        if self.busqueda is not None and self.busqueda["coincidencias"] != 1:
+        if self.busqueda is not None and self.busqueda["coincidencias"] != 1 and not self.consulta_interna:
             opciones = self.busqueda["cotizaciones"]
             if not opciones:
                 if not text or not self._pide_orientacion_sin_consultar_cotizacion():
@@ -443,18 +428,6 @@ class ComercialTools:
             problemas.append('No hay un enlace de pago confirmado. Comunica solo su disponibilidad verificada y evita prometer un envío futuro. La aceptación puede registrarse por este chat.')
         if self.error_operacion and not re.search(r'no.{0,25}(?:confirm|registr|autoriz)',text or '',re.I):
             problemas.append('La última operación devolvió error: explica brevemente qué no quedó confirmado. No prometas un aviso inevitable ni afirmes registro; conserva toda la explicación comercial útil.')
-        if self.operacion == 'preparar' and self.cotizacion_preparada and self.actual and self.actual.get('estado') == 'pendiente' and not self.error_operacion:
-            problemas.append('La propuesta quedó pendiente: solicita su revisión interna con comercial_solicitar_aprobacion usando su ID y versión antes de confirmar que se solicitó. El consentimiento de aviso es independiente.')
-        normal_user=unicodedata.normalize('NFKD',self.inbound_text or '').encode('ascii','ignore').decode().lower()
-        normal_text=unicodedata.normalize('NFKD',text or '').encode('ascii','ignore').decode().lower()
-        if not self.consulta_interna and not self.error_operacion and self._pide_nueva_evaluacion(normal_user):
-            problemas.append("El cliente pide una evaluación nueva. Una resolución anterior solo es antecedente. Si el asunto está identificado, registra la consulta interna; si falta un dato indispensable, pregunta solo por ese dato. Confirma únicamente lo acreditado por el recibo.")
-        if not self.actual and not self.version_historica_consultada and self.busqueda is None and not self.error_operacion and not self._rechaza_cotizacion() and re.search(r'(?:quiero|necesito|solicito|deseo).{0,60}cotiz|(?:prepara|registra).{0,40}(?:propuesta|cotiz)',normal_user):
-            problemas.append('El cliente solicitó una cotización. Si tienes información suficiente, utiliza comercial_preparar; para un servicio fuera del catálogo usa conceptos vacío y pendientes sin precio. No afirmes registro sin respuesta real. Si faltan datos indispensables pregunta solamente por ellos.')
-        if re.search(r'(?:quiero|necesito|solicito|deseo).{0,60}(?:cotiz|contrat)|(?:prepara|registra).{0,35}(?:propuesta|cotiz)',normal_user) and re.search(r'¿[^?]*(?:quieres|gustaria|parece|podemos)[^?]*(?:prepar|registr)[^?]*\?',normal_text):
-            problemas.append('El cliente ya pidió cotizar o contratar. No preguntes otra vez si quiere preparar la propuesta: usa la herramienta apropiada con el contexto y confirma solo su resultado. Atiende también precio y alcance.')
-        if self.actual and self.actual.get('estado')=='pendiente' and re.search(r'¿[^?]*(?:solicit|pedir)[^?]*aprobacion[^?]*\?',normal_text):
-            problemas.append('Solicitar revisión administrativa de una cotización pendiente es un paso interno: ejecútalo sin pedir otra autorización al cliente. El consentimiento voluntario de aviso es independiente.')
         return problemas
 
     def respuesta_verificada(self, text: str | None) -> str | None:
@@ -583,25 +556,18 @@ class ComercialTools:
             if q["proyecto"] or q["servicios"]
         ]
 
-    @staticmethod
-    def _pide_nueva_evaluacion(texto: str) -> bool:
-        return bool(
-            re.search(r"\b(?:nueva|otra)\s+(?:evaluacion|consulta)\b|\b(?:vuelve|volver)\s+a\s+evaluar\b", texto)
-            and re.search(r"\b(?:necesito|quiero|solicito|pido|registra|equipo|intern[ao])\b", texto)
-        )
-
-    def _rechaza_cotizacion(self) -> bool:
-        texto = unicodedata.normalize('NFKD', self.inbound_text or '').encode('ascii', 'ignore').decode().lower()
-        return bool(re.search(r'\b(?:no|sin|evita)\s+(?:\w+\s+){0,8}(?:cotizar|cotice[sn]?|cotizacion(?:es)?|propuestas?)\b|\bno\s+(?:quiero|deseo|necesito|solicito|prepares?|generes?|registres?)\b[^.!?\n]{0,50}\bpresupuesto\b', texto))
-
     async def execute(self, name: str, args: dict[str, Any], tool_call_id: str) -> dict[str, Any]:
         if not self.enabled or name not in NAMES:
             return {"ok": False, "error": "no_disponible"}
-        if name == 'comercial_preparar' and self._rechaza_cotizacion():
-            return {'ok': False, 'error': 'cotizacion_no_solicitada'}
         definition = next(t["function"]["parameters"] for t in TOOL_SCHEMAS if t["function"]["name"] == name)
         if set(args) - set(definition["properties"]) or not set(definition["required"]) <= set(args):
             return {"ok": False, "error": "argumentos_invalidos"}
+        if name == "comercial_solicitar_aprobacion" and not {"cotizacionId", "version"}.intersection(args):
+            recibo = self.preparacion_confirmada or {}
+            if recibo.get("cotizacionId") and recibo.get("version"):
+                args = {**args, "cotizacionId": recibo["cotizacionId"], "version": recibo["version"]}
+        if name == "comercial_solicitar_aprobacion" and not {"cotizacionId", "version"} <= args.keys():
+            return {"ok": False, "error": "referencia_cotizacion_necesaria"}
         if name == "comercial_consulta_seguimiento":
             recibo = self.consulta_interna or {}
             if recibo.get("consultaId") == args["consultaId"] and recibo.get("seguimientoSolicitado") is True:

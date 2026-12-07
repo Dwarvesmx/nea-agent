@@ -66,7 +66,7 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
     assert contador == 1
 
 
-async def test_memoria_y_respuesta_en_la_misma_inferencia(respx_mock):
+async def test_memoria_deja_el_turno_abierto_para_continuar(respx_mock):
     crm = CrmClient("http://crm.test","ficticia")
     respx_mock.get("http://crm.test/api/bot/comercial").respond(200,json={"cotizaciones":[],"ecp":{"nombre":"Rosa","memoria":[]}})
     registro = respx_mock.post("http://crm.test/api/bot/comercial").respond(200,json={"resultadoNegocio":"memoria_actualizada","datos":1})
@@ -75,19 +75,21 @@ async def test_memoria_y_respuesta_en_la_misma_inferencia(respx_mock):
         llamadas = 0
         async def complete(self,messages,tools):
             self.llamadas += 1
+            if self.llamadas == 2:
+                assert messages[-1]["role"] == "tool"
+                return SimpleNamespace(content="Puedes mostrar tres fragancias de entrada.", tool_calls=[])
             assert any(t["function"]["name"]=="comercial_memoria" for t in tools)
             assert any("Memoria comercial" in m.get("content","") for m in messages)
             return SimpleNamespace(content="",tool_calls=[SimpleNamespace(
                 id="memoria",name="comercial_memoria",arguments={
                     "datos":[{"campo":"giro","clase":"hecho_cliente","valor":"vendo perfumes","evidencia":"vendo perfumes"}],
-                    "respuesta":"Puedes mostrar tres fragancias de entrada y facilitar los pedidos por WhatsApp.",
                 })])
 
     ctx = SimpleNamespace(crm=crm,llm=Modelo(),agenda_enabled=False)
     runtime = ToolRuntime(ctx,Conversation(1,"sintetica"),"hilo",dispatch_id="d",comercial_inbound_id="m",
                           comercial_enabled=True,comercial_inbound_text="También vendo perfumes")
     assert "tres fragancias" in await _tool_loop(ctx,[],runtime)
-    assert ctx.llm.llamadas == 1
+    assert ctx.llm.llamadas == 2
     assert registro.call_count == 1
     assert b'"mensajeOrigenId":"m"' in registro.calls[0].request.content
     assert b'"respuesta"' not in registro.calls[0].request.content
@@ -122,7 +124,10 @@ async def test_seguimiento_explicito_confirma_recibo_sin_promesa(respx_mock):
         })
         runtime = ComercialTools(crm,"hilo","d","m",enabled=True,
                                  inbound_text="Avísame por WhatsApp cuando haya respuesta sobre difusión.")
-        assert "Registré tu solicitud de seguimiento" in await runtime.iniciar([])
+        assert await runtime.iniciar([]) is None
+        assert not registro.called
+        assert (await runtime.execute("comercial_consulta_seguimiento", {"consultaId":"consulta"}, "tc"))["ok"]
+        assert "Registré tu solicitud de seguimiento" in runtime.respuesta_verificada(None)
         assert registro.call_count == 1
         assert b'"action":"consulta_seguimiento"' in registro.calls[0].request.content
         assert b'"mensajeOrigenId":"m"' in registro.calls[0].request.content
@@ -296,3 +301,46 @@ def test_consulta_preexistente_con_cuota_agotada_informa_estado():
     runtime.consulta_interna = {"consultaId": "consulta", "proyecto": "Nueva sucursal",
                                "resultadoNegocio": "sin_cambios", "estado": "en_revision"}
     assert runtime.respaldo_cuota() == "Tu consulta sobre Nueva sucursal sigue en revisión."
+
+
+async def test_ecp_respeta_limite_explicito_por_encima_del_recorte_anterior(respx_mock, monkeypatch):
+    monkeypatch.setenv("NEA_ECP_MAX_BYTES", "32768")
+    crm = CrmClient("http://crm.test", "ficticia")
+    memoria = [{"campo":"recursos", "valor":"material de catálogo "*7,
+                "proyecto":f"Proyecto {i}", "clase":"hecho_cliente"} for i in range(110)]
+    respx_mock.get("http://crm.test/api/bot/comercial").respond(
+        200, json={"cotizaciones":[], "ecp":{"nombre":"Rosa","memoria":memoria}}
+    )
+    runtime = ComercialTools(crm, "hilo", "d", "m", enabled=True, inbound_text="Revisemos los recursos.")
+    mensajes = []
+    try:
+        await runtime.iniciar(mensajes)
+        proyeccion = next(m["content"] for m in mensajes if m["content"].startswith("Memoria comercial"))
+        assert "Proyecto 109" in proyeccion
+        assert 16384 < len(proyeccion.encode("utf-8")) < 32768
+    finally:
+        await crm.aclose()
+
+
+async def test_aprobacion_puede_reutilizar_referencia_del_recibo_del_turno(respx_mock):
+    crm = CrmClient("http://crm.test", "ficticia")
+    registro = respx_mock.post("http://crm.test/api/bot/comercial").respond(200, json={
+        "cotizacionId":"q", "version":2, "estado":"pendiente", "consentimiento":{"registrado":True},
+    })
+    runtime = ComercialTools(crm, "hilo", "d", "m", enabled=True, inbound_text="Sí, avísame.")
+    try:
+        assert (await runtime.execute("comercial_solicitar_aprobacion", {"avisar":True}, "tc"))["error"] == "referencia_cotizacion_necesaria"
+        runtime.preparacion_confirmada = {"cotizacionId":"q", "version":2}
+        assert (await runtime.execute("comercial_solicitar_aprobacion", {"avisar":True}, "tc2"))["ok"]
+        body = json.loads(registro.calls[0].request.content)
+        assert (body["cotizacionId"], body["version"], body["mensajeAvisoId"]) == ("q", 2, "m")
+    finally:
+        await crm.aclose()
+
+
+async def test_busqueda_vacia_no_oculta_recibo_de_consulta_independiente():
+    runtime = ComercialTools(None, "hilo", "despacho", "entrada", enabled=True)
+    runtime.busqueda = {"coincidencias": 0, "cotizaciones": []}
+    runtime.consulta_interna = {"resultadoNegocio": "consulta_registrada", "seguimientoSolicitado": True}
+    texto = "Registré la evaluación. Tu autorización de aviso quedó registrada."
+    assert await runtime.finalizar(texto) == texto

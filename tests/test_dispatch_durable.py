@@ -88,6 +88,37 @@ async def test_failed_handoff_remains_recoverable(monkeypatch):
     await ctx.crm.aclose()
 
 
+@pytest.mark.parametrize("motivo", ["recuperado", "vencido", "excepcion", "timeout"])
+async def test_fallo_operativo_comercial_no_pausa_ni_repite_turno(monkeypatch, caplog, motivo):
+    import asyncio
+
+    ctx = make_ctx(make_settings())
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    ctx.crm.post_handoff = AsyncMock()
+    data = payload()
+    if motivo == "vencido":
+        data["expiresAt"] = "2000-01-01T00:00:00Z"
+    await ctx.store.enqueue_dispatch("org_a", data)
+    row = next(iter(ctx.store.dispatch_inbox.values()))
+    if motivo == "recuperado":
+        row["state"] = "started"
+    async def procesar(*args, **kwargs):
+        if motivo == "timeout":
+            await asyncio.sleep(1)
+        raise RuntimeError("falla de prueba")
+    proceso = AsyncMock(side_effect=procesar)
+    monkeypatch.setattr("app.dispatch._procesar", proceso)
+    if motivo == "timeout":
+        monkeypatch.setattr(ctx.settings, "dispatch_turn_timeout_seconds", 0.01)
+    assert await drain_one(ctx)
+    assert not await drain_one(ctx)
+    assert row["state"] == "done"
+    ctx.crm.post_handoff.assert_not_called()
+    assert proceso.await_count == int(motivo in {"excepcion", "timeout"})
+    assert "motivo=" + motivo in caplog.text
+    await ctx.crm.aclose()
+
+
 async def test_pdf_parser_isolated_valid_and_corrupt():
     import io
     from pypdf import PdfWriter

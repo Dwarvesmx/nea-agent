@@ -51,9 +51,10 @@ class Medidor:
 
 
 class LimiteOpenRouter:
-    def __init__(self, api_key: str, proveedor: str, archivo: Path, modelo: str = MODELO):
+    def __init__(self, api_key: str, proveedor: str, archivo: Path, modelo: str = MODELO, *, limites=(MAX_SALIDA, MAX_SALIDA_COMPLEJA)):
         self.proveedor = proveedor
         self.modelo = modelo
+        self.limites = limites
         self.imagen_prueba = None
         self.control = httpx.AsyncClient(base_url=BASE,headers={"Authorization":f"Bearer {api_key}"},timeout=12)
         self.medidor = Medidor(archivo)
@@ -78,12 +79,22 @@ class LimiteOpenRouter:
         campos_entrada = ("prompt","input_cache_read")
         if not (self.modelo.startswith("anthropic/") and self.proveedor == "anthropic"):
             campos_entrada += ("input_cache_write","input_cache_write_1h")
+        self.texto_acotado = self.limites != (MAX_SALIDA, MAX_SALIDA_COMPLEJA) and self.proveedor == "openai" and self.modelo in {
+            "openai/gpt-6-luna", "openai/gpt-6.2-sol",
+        }
+        self.umbral_tarifa = None
+        if self.texto_acotado and len(tarifas) > 1:
+            if any(not isinstance(t.get("min_prompt_tokens"), int) or t["min_prompt_tokens"] <= 0 for t in tarifas[1:]):
+                raise PresupuestoLaboratorio("Umbral de tarifa no verificable")
+            self.umbral_tarifa = min(t["min_prompt_tokens"] for t in tarifas[1:])
+            tarifas = [p]
         entrada = max(_usd(t[k]) for t in tarifas for k in campos_entrada if k in t)
         salida = max(_usd(t["completion"]) for t in tarifas if "completion" in t)
         contexto = int(endpoint["context_length"])
-        if not 0 < contexto <= 2_000_000 or int(endpoint.get("max_completion_tokens",0)) < MAX_SALIDA_COMPLEJA:
+        if not 0 < contexto <= 2_000_000 or int(endpoint.get("max_completion_tokens",0)) < max(self.limites):
             raise PresupuestoLaboratorio("El endpoint no acredita límites compatibles")
-        self.techo = entrada * contexto + salida * MAX_SALIDA_COMPLEJA
+        self.tarifa_entrada = entrada
+        self.tarifa_salida = salida
         self.contexto = contexto
         self.ruta = {"only":[self.proveedor],"allow_fallbacks":False,"require_parameters":True,
                      "max_price":{"prompt":float(entrada*1_000_000),"completion":float(salida*1_000_000),"request":0,"image":0}}
@@ -107,7 +118,7 @@ class LimiteOpenRouter:
                 not self.imagen_prueba or partes != self.imagen_prueba
             ):
                 raise PresupuestoLaboratorio("Contenido multimedia fuera de la prueba autorizada")
-        if (cuerpo.get("model") != self.modelo or cuerpo.get("max_tokens") not in {MAX_SALIDA, MAX_SALIDA_COMPLEJA}
+        if (cuerpo.get("model") != self.modelo or cuerpo.get("max_tokens") not in self.limites
                 or cuerpo.get("provider") != self.ruta or cuerpo.get("stream") or cuerpo.get("plugins")
                 or cuerpo.get("transforms") or cuerpo.get("models")
                 or cuerpo.get("web_search_options")
@@ -118,7 +129,18 @@ class LimiteOpenRouter:
                 or any(t.get("type") != "function" for t in cuerpo.get("tools", []))
                 or len(request.content) + cuerpo["max_tokens"] + 4096 > self.contexto):
             raise PresupuestoLaboratorio("La solicitud excede el contrato de costo comprobado")
-        request.extensions["luk_as02_reserva"] = self.medidor.reservar(self.techo,await self.saldo())
+        # Un byte por token más margen de serialización del proveedor. Solo para
+        # esta ruta textual acreditada. Las imágenes conservan la cota completa.
+        entrada = self.contexto
+        if self.texto_acotado:
+            if any(not isinstance(m.get("content"), (str, type(None))) for m in cuerpo["messages"]):
+                raise PresupuestoLaboratorio("El ensayo ampliado admite exclusivamente texto")
+            entrada = len(request.content) + 4096
+            if self.umbral_tarifa is not None and entrada + cuerpo["max_tokens"] >= self.umbral_tarifa:
+                raise PresupuestoLaboratorio("La petición puede alcanzar otro tramo de precio")
+        techo = self.tarifa_entrada * entrada + self.tarifa_salida * cuerpo["max_tokens"]
+        request.extensions["luk_as02_techo"] = techo
+        request.extensions["luk_as02_reserva"] = self.medidor.reservar(techo, await self.saldo())
 
     async def despues(self, response: httpx.Response) -> None:
         if response.is_success:
@@ -127,5 +149,5 @@ class LimiteOpenRouter:
             if costo is not None:
                 importe = _usd(costo)
                 self.medidor.conciliar(response.request.extensions["luk_as02_reserva"],importe)
-                if importe > self.techo:
+                if importe > response.request.extensions["luk_as02_techo"]:
                     raise PresupuestoLaboratorio("El proveedor superó el techo acreditado")

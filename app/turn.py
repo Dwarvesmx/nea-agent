@@ -849,7 +849,12 @@ async def _tool_loop(
                 reparaciones_comerciales+=1
                 messages.append({"role":"assistant","content":reply.content})
                 messages.append({"role":"system","content":"Reformula tu respuesta sin repetir operaciones ya confirmadas. Conserva la explicación útil y responde las preguntas del cliente. Correcciones obligatorias: "+" ".join(observaciones)})
-                continue
+                try:
+                    reparada = await ctx.llm.complete(messages, tools=None)
+                    if reparada.content and not reparada.tool_calls:
+                        reply = reparada
+                except (ConsumoBloqueado, LlmExhausted):
+                    return await runtime.comercial_respuesta(candidato_comercial) or runtime.respaldo_comercial()
             resultado = await runtime.comercial_respuesta(reply.content)
             entrada = getattr(getattr(runtime, "_comercial", None), "inbound_text", None) or ""
             solo_simbolos = bool(resultado and not any(c.isalnum() for c in resultado))
@@ -899,12 +904,6 @@ async def _tool_loop(
                     "content": json.dumps(result, ensure_ascii=False, default=str),
                 }
             )
-            if len(reply.tool_calls) == 1 and tc.name == "comercial_memoria" and result.get("ok"):
-                texto = tc.arguments.get("respuesta")
-                if (isinstance(texto,str) and 0 < len(texto) <= 3000
-                        and _respuesta_invalida(texto,[]) is None
-                        and not runtime.comercial_observaciones(texto)):
-                    return await runtime.comercial_respuesta(texto)
     registrar_llm("turno_limite_herramientas", comercial=bool(runtime.comercial_tools()),
                   tenia_texto=bool(candidato_comercial), turno_hash=runtime.comercial_turno_hash())
     if runtime.comercial_tools():

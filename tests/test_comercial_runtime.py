@@ -21,7 +21,7 @@ async def test_preparacion_422_repetida_termina_con_respuesta_verificada(respx_m
 
         async def complete(self, messages, tools):
             self.calls += 1
-            if self.calls in {6, 8}:
+            if self.calls == 6 or tools is None:
                 return SimpleNamespace(content="Puedo organizar el catálogo por tipo de producto.", tool_calls=[])
             return SimpleNamespace(content=None, tool_calls=[SimpleNamespace(
                 id=f"call-{self.calls}", name="comercial_preparar", arguments={"conceptos": []}
@@ -32,7 +32,7 @@ async def test_preparacion_422_repetida_termina_con_respuesta_verificada(respx_m
                           dispatch_id="d", comercial_inbound_id="m", comercial_enabled=True,
                           comercial_inbound_text="Sí, por favor")
     result = await _tool_loop(ctx, [], runtime)
-    assert preparar.call_count == 1 and ctx.llm.calls == 8
+    assert preparar.call_count == 1 and ctx.llm.calls == 7
     assert "organizar el catálogo" in result and "no quedó confirmado" in result
     await crm.aclose()
 
@@ -120,22 +120,20 @@ async def test_consulta_comercial_no_envia_solo_emoji_ni_regenera_por_brevedad(r
     await crm.aclose()
 
 
-async def test_no_crea_cotizacion_cuando_cliente_la_rechaza(respx_mock):
+async def test_rechazo_de_cotizacion_se_conserva_desde_vocero(respx_mock):
     from app.comercial_v1 import ComercialTools
     crm = CrmClient("http://crm.test", "synthetic-commercial-key")
-    route = respx_mock.post("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200, json={}))
-    tools = ComercialTools(crm, "conv", "dispatch", "message", enabled=True,
-                           inbound_text="Solo quiero información. No deseo una cotización.")
-    result = await tools.execute("comercial_preparar", {"conceptos": []}, "call")
-    assert result == {"ok": False, "error": "cotizacion_no_solicitada"}
-    assert not route.called
-    assert not any('solicitó una cotización' in item for item in tools.observaciones("Te explico el servicio."))
-    tools.inbound_text = "Confirma con tu equipo la integración de inventario. Solo necesito esa consulta, sin cotizar todavía."
-    assert (await tools.execute("comercial_preparar", {"conceptos": []}, "call2"))["error"] == "cotizacion_no_solicitada"
-    assert not route.called
-    tools.inbound_text = "Sí, deseo una cotización para mi lavandería."
-    assert not tools._rechaza_cotizacion()
-    await crm.aclose()
+    try:
+        route = respx_mock.post("http://crm.test/api/bot/comercial").respond(
+            422, json={"error": {"code": "cotizacion_no_solicitada"}}
+        )
+        tools = ComercialTools(crm, "conv", "dispatch", "message", enabled=True,
+                               inbound_text="Solo quiero una evaluación, deja pendiente cualquier propuesta formal.")
+        result = await tools.execute("comercial_preparar", {"conceptos": []}, "call")
+        assert result == {"ok": False, "error": "cotizacion_no_solicitada"}
+        assert route.call_count == 1
+    finally:
+        await crm.aclose()
 
 
 def test_consulta_administrativa_no_es_solicitud_de_atencion_humana():
@@ -146,17 +144,6 @@ def test_consulta_administrativa_no_es_solicitud_de_atencion_humana():
     assert runtime.handoff_reason is None
     runtime._comercial.inbound_text = "Quiero hablar con alguien del equipo, por favor."
     assert runtime._handoff({"reason": "lead_request"})["ok"]
-
-
-def test_evaluacion_nueva_no_se_resuelve_con_antecedente():
-    from app.comercial_v1 import ComercialTools
-
-    tools = ComercialTools(None, "hilo", "despacho", "mensaje", enabled=True,
-                           inbound_text="Solicito una nueva evaluación de esta integración, sin generar cotización formal.")
-    assert tools._rechaza_cotizacion()
-    assert any("resolución anterior" in nota for nota in tools.observaciones("Ya hubo una respuesta."))
-    tools.consulta_interna = {"resultadoNegocio": "consulta_registrada"}
-    assert not any("resolución anterior" in nota for nota in tools.observaciones("Ya registré la evaluación."))
 
 
 def test_intencion_confirmada_y_extra_pendiente_no_bloquean_propuesta():
@@ -540,15 +527,14 @@ async def test_folio_de_cotizacion_sale_del_registro_confirmado(respx_mock):
     assert await tools.finalizar("Folio deadbeef · versión 3") == etiqueta
     await crm.aclose()
 
-def test_propuesta_personalizada_pendiente_solicita_revision_interna():
+def test_propuesta_personalizada_pendiente_no_reabre_herramientas_desde_el_verificador():
     from app.comercial_v1 import ComercialTools
-    t=ComercialTools(object(),'conv','d','m',enabled=True)
-    t.actual={'cotizacionId':'q','version':1,'estado':'pendiente'}
-    t.operacion='preparar'
-    t.cotizacion_preparada=('abc123',1)
-    assert any('comercial_solicitar_aprobacion' in x for x in t.observaciones('Tu propuesta sigue en revisión.'))
-    t.operacion='solicitar_aprobacion'
-    assert not any('comercial_solicitar_aprobacion' in x for x in t.observaciones('Tu propuesta sigue en revisión.'))
+    t = ComercialTools(object(), "conv", "d", "m", enabled=True)
+    t.actual = {"cotizacionId":"q", "version":1, "estado":"pendiente"}
+    t.operacion = "preparar"
+    t.cotizacion_preparada = ("abc123", 1)
+    assert t.observaciones("Tu propuesta está pendiente de revisión.") == []
+
 
 def test_formato_comercial_conserva_parrafos_y_corrige_solo_afirmacion_falsa():
     from app.comercial_v1 import ComercialTools

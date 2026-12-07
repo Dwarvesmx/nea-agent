@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timedelta
 
 from app.crm import CrmConflict, CrmError
@@ -56,11 +57,15 @@ class SenderWorker:
                 continue
             if now - item.created_at > self.MAX_AGE:
                 logger.error(
-                    "sender: pending %d agotó las 24 h sin entregar — abandonado + handoff",
+                    "sender: pending %d agotó las 24 h sin entregar — abandonado",
                     item.id,
                 )
                 await self._ctx.store.mark_pending_send_abandoned(item.id)
-                await self._handoff(ctx, item.crm_conversation_id)
+                if item.handoff_reason and item.handoff_reason != "error":
+                    await self._handoff(ctx, item.crm_conversation_id, item.handoff_reason)
+                elif not (item.dispatch_id and not ctx.settings.cloud_mode
+                          and os.getenv("NEA_COMERCIAL_V1_ENABLED") == "true"):
+                    await self._handoff(ctx, item.crm_conversation_id)
                 continue
             await self._attempt(ctx, item, now)
 
@@ -110,8 +115,8 @@ class SenderWorker:
         await ctx.store.add_message(item.conversation_id, "assistant", item.content)
         logger.info("sender: pending %d entregado", item.id)
 
-    async def _handoff(self, ctx: AppContext, crm_conv_id: str) -> None:
+    async def _handoff(self, ctx: AppContext, crm_conv_id: str, motivo: str = "error") -> None:
         try:
-            await ctx.crm.post_handoff(crm_conv_id, "error")
+            await ctx.crm.post_handoff(crm_conv_id, motivo)
         except CrmError as exc:
             logger.error("sender: no pude registrar el handoff tras abandono: %s", exc)

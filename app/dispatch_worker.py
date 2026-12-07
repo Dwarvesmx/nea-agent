@@ -31,6 +31,20 @@ async def drain_one(ctx: Any) -> bool:
         if job is None:
             return False
 
+        conversacion = job.payload.get("conversation") or {}
+        comercial = (
+            not getattr(ctx.settings, "cloud_mode", False) and conversacion.get("test") is not True
+            and os.getenv("NEA_COMERCIAL_V1_ENABLED") == "true"
+            and not has_demo_scope(job.payload)
+        )
+
+        async def fallo_operativo(motivo: str) -> None:
+            if comercial:
+                logger.error("dispatch_comercial_fallo dispatch_id=%s motivo=%s",
+                             job.payload.get("dispatchId"), motivo)
+            else:
+                await handoff(ctx, job.payload)
+
         async def execute() -> None:
             if has_demo_scope(job.payload):
                 if os.environ.get("DEMO_CONSUMER_ENABLED") != "true":
@@ -45,13 +59,13 @@ async def drain_one(ctx: Any) -> bool:
             expires = job.payload.get("expiresAt")
             expired = bool(expires and datetime.fromisoformat(expires.replace("Z", "+00:00")) <= datetime.now(timezone.utc))
             if job.recovery or expired:
-                await handoff(ctx, job.payload)
+                await fallo_operativo("recuperado" if job.recovery else "vencido")
             else:
                 try:
                     await _procesar(ctx, job.payload, durable=True)
                 except Exception:
-                    logger.exception("dispatch failed; handing off without replay")
-                    await handoff(ctx, job.payload)
+                    logger.exception("dispatch failed without replay")
+                    await fallo_operativo("excepcion")
 
         task = asyncio.create_task(execute())
         try:
@@ -61,11 +75,17 @@ async def drain_one(ctx: Any) -> bool:
                     if not task.done():
                         await job.heartbeat()
                 await task
-            await job.finish()
+        except TimeoutError:
+            if not comercial:
+                raise
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await fallo_operativo("timeout")
         finally:
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        await job.finish()
         return True
 
 

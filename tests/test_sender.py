@@ -10,6 +10,7 @@ from dataclasses import fields
 from datetime import timedelta
 
 import httpx
+import pytest
 
 from app import turn
 from app.crm_brains import BrainsCrmClient
@@ -240,6 +241,26 @@ async def test_sender_agota_24h_abandona_y_alerta(respx_mock):
     assert ctx.store.pending_sends[pid].abandoned_at is not None
     assert handoff.call_count == 1  # humano alertado vía handoff error
     await ctx.crm.aclose()
+
+
+@pytest.mark.parametrize("motivo", [None, "cliente"])
+async def test_envio_comercial_vencido_respeta_transferencia_explicita(respx_mock, monkeypatch, motivo):
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    ctx = make_ctx()
+    conv = await ctx.store.get_or_create_conversation(IDENTITY)
+    pid = await ctx.store.enqueue_pending_send(
+        conv.id, CRM_CONV_ID, "texto", dispatch_id="disp", handoff_reason=motivo,
+    )
+    ctx.store.pending_sends[pid].created_at = utcnow() - timedelta(hours=25)
+    handoff = respx_mock.post(f"{CRM_URL}/api/bot/handoff").respond(200, json={})
+    try:
+        await SenderWorker(ctx).tick()
+        assert ctx.store.pending_sends[pid].abandoned_at is not None
+        assert handoff.call_count == int(motivo is not None)
+        if motivo:
+            assert b'"cliente"' in handoff.calls[0].request.content
+    finally:
+        await ctx.crm.aclose()
 
 
 # ── El mapeo de la fila ───────────────────────────────────────────────────

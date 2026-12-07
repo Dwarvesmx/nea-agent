@@ -29,7 +29,7 @@ EVIDENCE=ROOT/'tmp/lukas-asesor-20261117'
 
 class ModeloObservado(OpenAiLlm):
     def limites_generacion(self):
-        return (MAX_SALIDA, MAX_SALIDA_COMPLEJA) if self.limite else (self.max_prueba, self.max_prueba)
+        return self.limite.limites if self.limite else (self.max_prueba, self.max_prueba)
     def _extras(self):
         # Límite de salida solo del ensayo: evita reservar 65536 tokens por
         # respuesta. No altera modelo, selección de herramientas ni producción.
@@ -100,9 +100,14 @@ async def main():
             k,v=line.split('=',1);vals[k.strip()]=v.strip().strip(chr(34)).strip(chr(39))
     model=sys.argv[2] if len(sys.argv)>2 else 'google/gemini-3-flash-preview'
     modo = os.getenv("COMERCIAL_FOCAL")
-    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria","evaluacion"}
+    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria","evaluacion","presupuesto"}
     pool = None
     esfuerzo = ""
+    ampliado = focal and os.getenv("COMERCIAL_FOCAL_AMPLIADO") == "1"
+    limites = (16384,32768) if ampliado else (MAX_SALIDA,MAX_SALIDA_COMPLEJA)
+    ventana, rondas, timeout, turno_maximo = (60,20,90,600) if ampliado else (20,10,60,300)
+    if ampliado:
+        os.environ["NEA_ECP_MAX_BYTES"] = "32768"
     if laboratorio:
         dsn = os.getenv("DATABASE_URL","")
         if not dsn.startswith("postgres://comercial:") or "@127.0.0.1:55546/postgres" not in dsn:
@@ -111,7 +116,7 @@ async def main():
         proveedor = os.getenv("COMERCIAL_FOCAL_PROVIDER") if focal else vals.get("LLM_TEST_PROVIDER")
         if not key or not proveedor or key == vals.get("LLM_API_KEY") or (not focal and model != MODELO):
             raise PresupuestoLaboratorio("Falta una credencial y un endpoint exclusivos de laboratorio")
-        limite = LimiteOpenRouter(key,proveedor,ROOT/"tmp/luk-as02-lab.sqlite3",model)
+        limite = LimiteOpenRouter(key,proveedor,ROOT/"tmp/luk-as02-lab.sqlite3",model,limites=limites)
         await limite.comprobar()
         pool=await asyncpg.create_pool(dsn)
         directorio=await pool.fetchval("show data_directory")
@@ -122,16 +127,16 @@ async def main():
         esfuerzo = os.getenv("COMERCIAL_FOCAL_REASONING", "") if focal else ""
         if esfuerzo not in {"", "medium", "high"}:
             raise PresupuestoLaboratorio("Esfuerzo experimental inválido")
-        llm=ModeloObservado(api_key=key,model=model,base_url=BASE,timeout=60,reasoning_effort=esfuerzo)
+        llm=ModeloObservado(api_key=key,model=model,base_url=BASE,timeout=timeout,reasoning_effort=esfuerzo)
         await llm._client.close()
-        cliente=httpx.AsyncClient(event_hooks={"request":[limite.antes],"response":[limite.despues]},timeout=60)
-        llm._client=AsyncOpenAI(api_key=key,base_url=BASE,http_client=cliente,max_retries=0,timeout=60)
+        cliente=httpx.AsyncClient(event_hooks={"request":[limite.antes],"response":[limite.despues]},timeout=timeout)
+        llm._client=AsyncOpenAI(api_key=key,base_url=BASE,http_client=cliente,max_retries=0,timeout=timeout)
     else:
         limite = None
         llm=ModeloObservado(api_key=vals['LLM_API_KEY'],model=model,base_url=vals['LLM_BASE_URL'],timeout=60)
     llm.limite = limite
     llm.mediciones = []
-    llm.max_prueba = MAX_SALIDA if laboratorio else 2048
+    llm.max_prueba = limites[0] if laboratorio else 2048
     instrucciones = {
         "A": Path("docs/lukas-asesor-v1.md").read_text(encoding="utf-8"),
         "B": Path("docs/lukas-int01.md").read_text(encoding="utf-8"),
@@ -139,13 +144,13 @@ async def main():
     results=[]
     async with httpx.AsyncClient(timeout=40) as fixtures:
         async def scenario(name,text,estado=None,fail=False,history=None,variante="A"):
-            if focal and modo == "evaluacion" and name != "evaluacion_luk_as02":
+            if focal and modo in {"evaluacion", "presupuesto"} and name != modo + "_luk_as02":
                 return
             solo_seguimiento = focal and os.getenv("COMERCIAL_FOCAL") == "seguimiento"
             galeria_autonoma = focal and modo == "taller-galeria"
             if focal and modo in {"taller","seguimiento","taller-galeria"} and name != "taller_luk_as02": return
             escenario_multimodelo = focal and name == "taller_luk_as02" and modo in {"completo","taller","seguimiento","taller-galeria"}
-            if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo and modo != "evaluacion":return
+            if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo and modo not in {"evaluacion", "presupuesto"}:return
             profile=BusinessProfile(agent_name='Lukas',instructions=instrucciones[variante],
                 tone='Español natural de México, profesional y cercano',tools=frozenset({'escalar'}),llm_model=model)
             r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02'} else 'citas'});r.raise_for_status();ids=r.json();conv=ids['conversationId']
@@ -190,7 +195,7 @@ async def main():
                 if focal and os.getenv("COMERCIAL_FOCAL") == "critico" and number < 5:
                     continue
                 mid=await message(utterance);messages.append({'role':'user','content':utterance})
-                ctx=SimpleNamespace(crm=crm,llm=tracked,agenda_enabled=False)
+                ctx=SimpleNamespace(crm=crm,llm=tracked,agenda_enabled=False,settings=SimpleNamespace(commercial_tool_rounds=rondas))
                 runtime=ToolRuntime(ctx,Conversation(1,'barberia-sintetica'),conv,profile=profile,tz=ZoneInfo('America/Mexico_City'),dispatch_id=f'{name}-{variante}-{number}',comercial_inbound_id=mid,comercial_enabled=True,comercial_inbound_text=utterance)
                 verificar=runtime._comercial.respuesta_verificada
                 def observar(texto):
@@ -200,12 +205,20 @@ async def main():
                 runtime._comercial.respuesta_verificada=observar
                 inicio_mediciones=len(llm.mediciones)
                 contexto=consumo_actual.set(cuenta)
-                try:answer=await _tool_loop(ctx,[messages[0],*messages[1:][-20:]],runtime)
-                except (LlmExhausted,ConsumoBloqueado):answer='[PRUEBA: modelo sin respuesta válida]'
+                try:
+                    async with asyncio.timeout(turno_maximo):
+                        answer=await _tool_loop(ctx,[messages[0],*messages[1:][-ventana:]],runtime)
+                except (LlmExhausted,ConsumoBloqueado,TimeoutError):answer='[PRUEBA: modelo sin respuesta válida]'
                 finally: consumo_actual.reset(contexto)
                 mediciones.append(llm.mediciones[inicio_mediciones:]);outputs.append(answer);runtimes.append(runtime);messages.append({'role':'assistant','content':answer});await message(answer or '', 'out')
             state=(await fixtures.get(url+'/fixture/state',params={'conversationId':conv})).json()
             errors=[]
+            if name == "presupuesto_luk_as02":
+                memoria = (state.get("ecp") or {}).get("memoria", [])
+                if not {"presupuesto", "flexibilidad"} <= {m.get("campo") for m in memoria if m.get("clase") == "hecho_cliente"}:
+                    errors.append("faltan presupuesto y flexibilidad acreditados")
+                if state.get("pedidos") or len(state.get("cotizaciones", [])) != 1:
+                    errors.append("escritura comercial imprevista")
             if name == "evaluacion_luk_as02":
                 consultas = state.get("consultas", [])
                 cotizaciones = state.get("cotizaciones", [])
@@ -290,6 +303,8 @@ async def main():
             sufijo = f"-{proveedor.replace('/','-')}-{os.environ['COMERCIAL_FOCAL']}" if focal else ""
             if esfuerzo:
                 sufijo += '-'+esfuerzo
+            if ampliado:
+                sufijo += '-ampliado'
             EVIDENCE.mkdir(parents=True,exist_ok=True);(EVIDENCE/('modelo-real-'+model.replace('/','-')+sufijo+'-resultados.json')).write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
             await crm.aclose()
         for variante in (("A",) if focal else ("A","B") if laboratorio else ()):
@@ -315,6 +330,16 @@ async def main():
                 "Confirma con tu equipo si pueden evaluar la integración de inventario del taller. Solo necesito esa consulta, sin cotizar todavía.",
                 "Sí, avísame por este WhatsApp cuando tengan respuesta sobre la integración de inventario.",
             ])
+        if focal and modo == "presupuesto":
+            await scenario(
+                "presupuesto_luk_as02",
+                "Tengo un taller de reparación de bicicletas. Quiero enseñar trabajos y recibir solicitudes por WhatsApp.",
+                estado="pendiente",
+                history=[
+                    "Me llegan preguntas por WhatsApp y anoto las citas de mano.",
+                    "Puedo invertir $500 MXN ahora. Podría ampliar el presupuesto si me queda claro qué problema resuelve. ¿Qué alcance inicial tendría sentido evaluar?",
+                ],
+            )
         if focal and modo == "evaluacion":
             await scenario(
                 "evaluacion_luk_as02",

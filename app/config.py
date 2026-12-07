@@ -161,14 +161,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("LLM_TIMEOUT_SECONDS"),
     )
 
-    # NO hay tope de tokens de salida, y es una decisión, no un olvido.
-    #
-    # En huaraches se puso uno el 8-sep con un banco que prometía partir a la
-    # mitad el peor caso. En producción hizo lo contrario: el modelo gastaba
-    # los tokens razonando, chocaba con la pared y había que repetir la
-    # llamada entera. Un turno de 53 s. El tope convertía UNA llamada lenta en
-    # DOS. Se quitó el mismo día.
-
+    # app/llm.py aplica el techo ordinario y el de recuperación. Los valores
+    # pueden configurarse por entorno o por modelo con LLM_OUTPUT_LIMITS_BY_MODEL.
     history_window: int = Field(default=20, ge=1, le=200)
     commercial_tool_rounds: int = Field(default=10, ge=1, le=24)
     dispatch_turn_timeout_seconds: float = Field(default=300, ge=45, le=900)
