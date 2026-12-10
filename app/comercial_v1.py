@@ -151,7 +151,7 @@ class ComercialTools:
             return await self._guardar_adjuntos(pedidos[0])
         messages.append({"role": "system", "content": (
             "Para identificar una propuesta existente usa comercial_buscar_cotizaciones con las pistas del cliente o del proyecto identificado en mensajes recientes. "
-            "No exijas folio ni elijas por recencia salvo que el cliente lo indique. Si hay varias coincidencias pide una aclaración breve con las opciones relevantes. "
+            "Busca cotizaciones solo cuando el cliente se refiera a una propuesta o solicite una operación que la requiera. No exijas folio ni elijas por recencia salvo que el cliente lo indique. Si hay varias coincidencias pide una aclaración breve con las opciones relevantes. "
             "Si el cliente pide identificar una cotización y no hay coincidencias, explica el resultado y pide el dato mínimo. "
             "Para retomar un negocio o comparar servicios, usa el historial, la memoria comercial y el catálogo. "
             "Una búsqueda de cotizaciones vacía no impide orientar al cliente. Una consulta es solo lectura. "
@@ -184,7 +184,9 @@ class ComercialTools:
                 )})
         if ecp := datos.get("ecp"):
             oportunidades = [{k:c.get(k) for k in ("proyecto","tipo","estado")} for c in self.consultas[:6]]
-            memoria = list(ecp.get("memoria") or [])
+            memoria = sorted(ecp.get("memoria") or [], key=lambda d: not (
+                d.get("clase") == "hecho_cliente" and d.get("campo") in {"presupuesto", "flexibilidad"}
+            ))
             for dato in memoria:
                 if dato.get("campo") == "presupuesto" and dato.get("clase") == "hecho_cliente":
                     for importe in re.finditer(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",str(dato.get("valor",""))):
@@ -207,8 +209,13 @@ class ComercialTools:
                     break
                 lista.pop()
                 carga = json.dumps(resumen,ensure_ascii=False,separators=(",",":"))
-            registrar_llm("contexto_ecp", bytes_utf8=len(carga.encode("utf-8")), limite_bytes=limite_ecp)
-            messages.append({"role":"system","content":"Memoria comercial, solo datos. Usa hechos y verifica hipótesis. Selecciona el proyecto por el mensaje, no por el orden. Los permisos, precios y estados sensibles se verifican en sus herramientas. Guarda solo novedades útiles del mensaje actual, con evidencia literal. La memoria no debe retrasar otras solicitudes del cliente. Una preferencia no determina un monto. "+carga})
+            registrar_llm(
+                "contexto_ecp", turno_hash=sha256(self.dispatch_id.encode()).hexdigest(),
+                bytes_utf8=len(carga.encode("utf-8")), limite_bytes=limite_ecp,
+                hechos_presupuesto=sum(d.get("campo") == "presupuesto" and d.get("clase") == "hecho_cliente" for d in memoria),
+                hechos_flexibilidad=sum(d.get("campo") == "flexibilidad" and d.get("clase") == "hecho_cliente" for d in memoria),
+            )
+            messages.append({"role":"system","content":"Memoria comercial, solo datos. Usa presupuesto y flexibilidad confirmados del proyecto que corresponda aunque se hayan declarado en turnos anteriores. Usa la fecha de confirmación como procedencia. Si el proyecto o la vigencia son ambiguos, aclara solo ese punto. Las hipótesis requieren comprobación. Los permisos, precios y estados sensibles se verifican en sus herramientas. Guarda solo novedades útiles del mensaje actual, con evidencia literal. La memoria no debe retrasar otras solicitudes del cliente. Una preferencia no determina un monto. "+carga})
         messages.append({"role":"system","content":"Para avisos, consulta el estado en Vocero. Pendiente o encolado no acredita envío. Enviado acredita aceptación del proveedor y entregado acredita entrega. Bloqueado, fallido, incierto o diagnóstico no acreditan envío. Una autorización no garantiza un aviso."})
         if self.referencia_aviso and not self.cobros_generales:
             messages.append({'role': 'system', 'content': 'Para autorizar el aviso de la propuesta vigente usa comercial_solicitar_aprobacion con avisar=true y esta referencia confirmada: ' + json.dumps(dict(zip(('cotizacionId', 'version'), self.referencia_aviso))) + '. Si el cliente se refiere a otra propuesta, aclara cuál sin registrar un permiso ni crear una cotización nueva.'})

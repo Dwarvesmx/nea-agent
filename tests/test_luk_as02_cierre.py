@@ -344,3 +344,37 @@ async def test_busqueda_vacia_no_oculta_recibo_de_consulta_independiente():
     runtime.consulta_interna = {"resultadoNegocio": "consulta_registrada", "seguimientoSolicitado": True}
     texto = "Registré la evaluación. Tu autorización de aviso quedó registrada."
     assert await runtime.finalizar(texto) == texto
+
+
+async def test_ecp_prioriza_presupuesto_segun_proyecto_al_recortar(respx_mock, monkeypatch):
+    monkeypatch.setenv("NEA_ECP_MAX_BYTES", "1024")
+    crm = CrmClient("http://crm.test", "ficticia")
+    memoria = [{"campo":"recursos", "valor":"material de catálogo "*7,
+                "proyecto":f"Proyecto {i}", "clase":"hecho_cliente"} for i in range(20)]
+    memoria.extend([
+        {"campo":"presupuesto", "valor":"$2,500 MXN", "proyecto":"Cafetería Norte", "clase":"hecho_cliente"},
+        {"campo":"flexibilidad", "valor":"puedo ampliar la inversión", "proyecto":"Cafetería Norte", "clase":"hecho_cliente"},
+    ])
+    respx_mock.get("http://crm.test/api/bot/comercial").respond(
+        200, json={"cotizaciones":[], "ecp":{"nombre":"Prospecto", "memoria":memoria}}
+    )
+    runtime = ComercialTools(crm, "hilo", "d", "m", enabled=True, inbound_text="Retomo la cafetería.")
+    mensajes = []
+    try:
+        await runtime.iniciar(mensajes)
+        contexto = next(m["content"] for m in mensajes if m["content"].startswith("Memoria comercial"))
+        proyeccion = json.loads(contexto[contexto.index('{"nombre"'):])
+        assert [d["campo"] for d in proyeccion["memoria"][:2]] == ["presupuesto", "flexibilidad"]
+        assert all(d["proyecto"] == "Cafetería Norte" for d in proyeccion["memoria"][:2])
+        assert len(proyeccion["memoria"]) < len(memoria)
+    finally:
+        await crm.aclose()
+
+
+def test_recuperacion_conserva_recibo_de_consulta_tras_error_independiente():
+    runtime = ToolRuntime(SimpleNamespace(crm=None), Conversation(1, "sintetica"), "hilo",
+                          dispatch_id="d", comercial_inbound_id="m", comercial_enabled=True)
+    runtime._comercial.consulta_interna = {"resultadoNegocio":"consulta_registrada", "seguimientoSolicitado": True}
+    runtime.comercial_ultimo_resultado = {"ok":False, "error":"memoria_sin_evidencia"}
+    instruccion = runtime.comercial_recuperacion()
+    assert "consulta_registrada" in instruccion and "seguimientoSolicitado" in instruccion

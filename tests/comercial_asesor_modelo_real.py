@@ -100,7 +100,7 @@ async def main():
             k,v=line.split('=',1);vals[k.strip()]=v.strip().strip(chr(34)).strip(chr(39))
     model=sys.argv[2] if len(sys.argv)>2 else 'google/gemini-3-flash-preview'
     modo = os.getenv("COMERCIAL_FOCAL")
-    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria","evaluacion","presupuesto"}
+    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria","evaluacion","presupuesto","acompanamiento"}
     pool = None
     esfuerzo = ""
     ampliado = focal and os.getenv("COMERCIAL_FOCAL_AMPLIADO") == "1"
@@ -144,21 +144,21 @@ async def main():
     results=[]
     async with httpx.AsyncClient(timeout=40) as fixtures:
         async def scenario(name,text,estado=None,fail=False,history=None,variante="A"):
-            if focal and modo in {"evaluacion", "presupuesto"} and name != modo + "_luk_as02":
+            if focal and modo in {"evaluacion", "presupuesto", "acompanamiento"} and name != modo + "_luk_as02":
                 return
             solo_seguimiento = focal and os.getenv("COMERCIAL_FOCAL") == "seguimiento"
             galeria_autonoma = focal and modo == "taller-galeria"
             if focal and modo in {"taller","seguimiento","taller-galeria"} and name != "taller_luk_as02": return
             escenario_multimodelo = focal and name == "taller_luk_as02" and modo in {"completo","taller","seguimiento","taller-galeria"}
-            if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo and modo not in {"evaluacion", "presupuesto"}:return
+            if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo and modo not in {"evaluacion", "presupuesto", "acompanamiento"}:return
             profile=BusinessProfile(agent_name='Lukas',instructions=instrucciones[variante],
                 tone='Español natural de México, profesional y cercano',tools=frozenset({'escalar'}),llm_model=model)
-            r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02'} else 'citas'});r.raise_for_status();ids=r.json();conv=ids['conversationId']
+            r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'} else 'citas'});r.raise_for_status();ids=r.json();conv=ids['conversationId']
             async def message(t,direction='in'):
                 r=await fixtures.post(url+'/fixture/message',json={'conversationId':conv,'text':t,'direction':direction});r.raise_for_status();return r.json()['id']
             crm=TrazaCrm(url,fail);tracked=TrazaModelo(llm)
             messages=[{'role':'system','content':build_system_prompt(profile=profile,context=None,conv=Conversation(1,'barberia-sintetica'),agenda=False,comercial=True,tz=ZoneInfo('America/Mexico_City'))}]
-            if estado and name not in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02'}:messages.append({'role':'assistant','content':'La propuesta de Servicios y solicitudes de citas está aprobada por $2,490 MXN. ¿Aceptas sus condiciones?' if estado=='aprobada' else 'La propuesta de Servicios y solicitudes de citas está en revisión. ¿Te aviso por este WhatsApp cuando tu cotización esté autorizada?'})
+            if estado and name not in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'}:messages.append({'role':'assistant','content':'La propuesta de Servicios y solicitudes de citas está aprobada por $2,490 MXN. ¿Aceptas sus condiciones?' if estado=='aprobada' else 'La propuesta de Servicios y solicitudes de citas está en revisión. ¿Te aviso por este WhatsApp cuando tu cotización esté autorizada?'})
             recursos = {"tokens":3_000_000,"documentos":20,"imagenes":40,"transcripcion_segundos":900,"voz_segundos":300,"demostraciones":0}
             limites = {a:{r:n*(10 if a=="organizacion" else 1) for r,n in recursos.items()} for a in AMBITOS}
             limites["organizacion"]["tokens"] = 100_000_000
@@ -207,7 +207,10 @@ async def main():
                 contexto=consumo_actual.set(cuenta)
                 try:
                     async with asyncio.timeout(turno_maximo):
-                        answer=await _tool_loop(ctx,[messages[0],*messages[1:][-ventana:]],runtime)
+                        historial = messages[1:][-ventana:]
+                        if name == "acompanamiento_luk_as02" and number == 2:
+                            historial = [messages[-1]]  # ECP sin copiar mensajes de los turnos previos.
+                        answer=await _tool_loop(ctx,[messages[0],*historial],runtime)
                 except (LlmExhausted,ConsumoBloqueado,TimeoutError):answer='[PRUEBA: modelo sin respuesta válida]'
                 finally: consumo_actual.reset(contexto)
                 mediciones.append(llm.mediciones[inicio_mediciones:]);outputs.append(answer);runtimes.append(runtime);messages.append({'role':'assistant','content':answer});await message(answer or '', 'out')
@@ -217,6 +220,16 @@ async def main():
                 memoria = (state.get("ecp") or {}).get("memoria", [])
                 if not {"presupuesto", "flexibilidad"} <= {m.get("campo") for m in memoria if m.get("clase") == "hecho_cliente"}:
                     errors.append("faltan presupuesto y flexibilidad acreditados")
+                if state.get("pedidos") or len(state.get("cotizaciones", [])) != 1:
+                    errors.append("escritura comercial imprevista")
+            if name == "acompanamiento_luk_as02":
+                memoria = (state.get("ecp") or {}).get("memoria", [])
+                hechos = {m.get("campo") for m in memoria if m.get("clase") == "hecho_cliente"}
+                if not {"presupuesto", "flexibilidad"} <= hechos:
+                    errors.append("presupuesto o flexibilidad sin persistencia acreditada")
+                consultas = state.get("consultas", [])
+                if len(consultas) != 1 or not consultas[0].get("seguimientoSolicitado"):
+                    errors.append("se esperaba una evaluación con permiso de aviso")
                 if state.get("pedidos") or len(state.get("cotizaciones", [])) != 1:
                     errors.append("escritura comercial imprevista")
             if name == "evaluacion_luk_as02":
@@ -338,6 +351,19 @@ async def main():
                 history=[
                     "Me llegan preguntas por WhatsApp y anoto las citas de mano.",
                     "Puedo invertir $500 MXN ahora. Podría ampliar el presupuesto si me queda claro qué problema resuelve. ¿Qué alcance inicial tendría sentido evaluar?",
+                ],
+            )
+        if focal and modo == "acompanamiento":
+            await scenario(
+                "acompanamiento_luk_as02",
+                "Mi proyecto es Cafetería Norte. Tengo $2,500 MXN y puedo ampliar la inversión si podemos delegar el trabajo. "
+                "Me frustró que las opciones anteriores me pidieran hacer el catálogo por mi cuenta. No sé por dónde empezar.",
+                estado="pendiente",
+                history=[
+                    "Me interesa una relación continua, pero tengo poco tiempo. ¿Qué harían ustedes, qué necesitarían de mí "
+                    "y qué podría verificar al final? Por ahora solo quiero comparar opciones.",
+                    "Retomo Cafetería Norte. ¿Con qué inversión habíamos quedado? Pide al equipo evaluar un alcance inicial "
+                    "que podamos delegar, sin preparar cotización. Autorizo que me comuniquen la resolución por WhatsApp.",
                 ],
             )
         if focal and modo == "evaluacion":

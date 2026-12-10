@@ -12,6 +12,7 @@ import logging
 import os
 import re
 from uuid import uuid4
+from hashlib import sha256
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -500,6 +501,9 @@ async def run_turn(
         comercial_comprobantes=tuple(comprobantes),
         adjunto_sin_peticion=bool(adjuntos_zernio and not any((m.text or "").strip() for m in inbound)),
     )
+    if comercial_disponible:
+        registrar_llm("perfil_comercial_turno", turno_hash=runtime.comercial_turno_hash(),
+                      huella_instrucciones=sha256((profile.instructions or "").encode()).hexdigest())
     cuota_bloqueada = False
     try:
         final_text = None
@@ -859,6 +863,7 @@ async def _tool_loop(
             entrada = getattr(getattr(runtime, "_comercial", None), "inbound_text", None) or ""
             solo_simbolos = bool(resultado and not any(c.isalnum() for c in resultado))
             registrar_llm("respuesta_comercial_verificada", correlation_id=getattr(reply, "correlation_id", None),
+                          turno_hash=runtime.comercial_turno_hash() if runtime.comercial_tools() else None,
                           longitud_entrada=len(reply.content or ""), longitud_salida=len(resultado or ""),
                           modificada=resultado != reply.content, solo_simbolos=solo_simbolos,
                           reparaciones=reparaciones_comerciales)
@@ -868,6 +873,11 @@ async def _tool_loop(
                               reparaciones=reparaciones_comerciales)
                 return "No pude preparar una respuesta clara a tu consulta. ¿Podrías repetirme qué información necesitas?"
             return resultado  # verifica recibo comercial antes de responder
+        if runtime.comercial_tools():
+            registrar_llm("herramientas_comerciales_turno", turno_hash=runtime.comercial_turno_hash(),
+                          correlation_id=getattr(reply, "correlation_id", None),
+                          ofrecidas=[t["function"]["name"] for t in disponibles],
+                          solicitadas=[tc.name for tc in reply.tool_calls])
         # content vacío con tool_calls es normal (turno solo-herramientas)
         messages.append(
             {
