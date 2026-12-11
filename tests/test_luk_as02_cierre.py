@@ -128,6 +128,8 @@ async def test_seguimiento_explicito_confirma_recibo_sin_promesa(respx_mock):
         assert not registro.called
         assert (await runtime.execute("comercial_consulta_seguimiento", {"consultaId":"consulta"}, "tc"))["ok"]
         assert "Registré tu solicitud de seguimiento" in runtime.respuesta_verificada(None)
+        respuesta = "Tu autorización de seguimiento quedó registrada. Podemos empezar por la zona donde te conocen."
+        assert await runtime.finalizar(respuesta) == respuesta
         assert registro.call_count == 1
         assert b'"action":"consulta_seguimiento"' in registro.calls[0].request.content
         assert b'"mensajeOrigenId":"m"' in registro.calls[0].request.content
@@ -139,13 +141,14 @@ async def test_seguimiento_explicito_confirma_recibo_sin_promesa(respx_mock):
         await crm.aclose()
 
 
-def test_recibo_de_consulta_sustituye_solo_la_respuesta_de_peticion_exclusiva():
+def test_recibo_de_consulta_conserva_respuesta_y_protege_pago():
     runtime = ComercialTools(None,"hilo","d","m",enabled=True,
                              inbound_text="Solo necesito esa consulta, sin cotizar todavía.")
     runtime.consulta_interna = {"resultadoNegocio":"consulta_registrada"}
-    assert runtime.respuesta_verificada("El pago quedó confirmado.") == (
-        "Registré la consulta con el equipo. Por aquí puedes revisar su estado cuando quieras."
-    )
+    natural = "Ya consulté al equipo. Conviene empezar por la zona donde más te conocen."
+    assert runtime.respuesta_verificada(natural) == natural
+    assert "pago quedó confirmado" not in (runtime.respuesta_verificada("El pago quedó confirmado.") or "")
+    assert "quedó registrada" in runtime.respuesta_verificada(None)
     runtime.inbound_text = "Consulta con el equipo y dime qué opciones tengo."
     respuesta = "Podemos revisar si te conviene empezar por una campaña pequeña."
     assert runtime.respuesta_verificada(respuesta) == respuesta
