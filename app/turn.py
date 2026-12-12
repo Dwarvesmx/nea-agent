@@ -497,7 +497,8 @@ async def run_turn(
         dispatch_id=turno.dispatch_id if turno else None,
         comercial_inbound_id=inbound[-1].wa_message_id if inbound else None,
         comercial_enabled=comercial_disponible,
-        comercial_inbound_text=inbound[-1].text if inbound else None,
+        comercial_inbound_text="\n".join(m.text for m in inbound if m.text) if inbound else None,
+        comercial_fragmentos=tuple((m.wa_message_id,m.text) for m in inbound if m.wa_message_id and m.text),
         comercial_comprobantes=tuple(comprobantes),
         adjunto_sin_peticion=bool(adjuntos_zernio and not any((m.text or "").strip() for m in inbound)),
     )
@@ -841,10 +842,13 @@ async def _tool_loop(
                 raise
             # Una respuesta vacía tras el error de función no elimina los datos
             # del servicio. Recupera una respuesta de texto sin repetir escrituras.
-            reply = await ctx.llm.complete(
-                [*messages, {"role": "system", "content": recuperacion}], tools=None
-            )
-            return await runtime.comercial_respuesta(reply.content)
+            try:
+                reply = await ctx.llm.complete(
+                    [*messages, {"role": "system", "content": recuperacion}], tools=None
+                )
+            except (LlmExhausted, ConsumoBloqueado):
+                return runtime.respaldo_comercial()
+            return await runtime.comercial_respuesta(reply.content) or runtime.respaldo_comercial()
         if not reply.tool_calls:
             observaciones=runtime.comercial_observaciones(reply.content)
             if observaciones and reparaciones_comerciales < 1:
@@ -852,7 +856,7 @@ async def _tool_loop(
                     candidato_comercial = reply.content
                 reparaciones_comerciales+=1
                 messages.append({"role":"assistant","content":reply.content})
-                messages.append({"role":"system","content":"Reformula tu respuesta sin repetir operaciones ya confirmadas. Conserva la explicación útil y responde las preguntas del cliente. Correcciones obligatorias: "+" ".join(observaciones)})
+                messages.append({"role":"system","content":"Reformula tu respuesta con el texto final para el cliente. Empieza por ayudarle, sin anunciar la corrección. Conserva la explicación útil y los recibos. Correcciones obligatorias: "+" ".join(observaciones)})
                 try:
                     reparada = await ctx.llm.complete(messages, tools=None)
                     if reparada.content and not reparada.tool_calls:

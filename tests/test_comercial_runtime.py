@@ -32,7 +32,7 @@ async def test_preparacion_422_repetida_termina_con_respuesta_verificada(respx_m
                           dispatch_id="d", comercial_inbound_id="m", comercial_enabled=True,
                           comercial_inbound_text="Sí, por favor")
     result = await _tool_loop(ctx, [], runtime)
-    assert preparar.call_count == 1 and ctx.llm.calls == 7
+    assert preparar.call_count == 1 and ctx.llm.calls == 6
     assert "organizar el catálogo" in result and "no quedó confirmado" in result
     await crm.aclose()
 

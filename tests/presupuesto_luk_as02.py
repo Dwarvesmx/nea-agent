@@ -12,6 +12,14 @@ MODELO = "z-ai/glm-5.3-flash"
 MAX_SALIDA = 8192
 MAX_SALIDA_COMPLEJA = 16384
 ESCALA = 1_000_000_000
+TOPE_USD = Decimal("3")
+RUTAS_TEXTO_ACOTADO = {
+    ("openai/gpt-6.2-sol", "openai"),
+    ("openai/gpt-6-luna", "openai"),
+    ("anthropic/claude-sonnet-5.5", "anthropic"),
+    ("deepseek/deepseek-v4.1-flash-1017", "deepseek"),
+    ("deepseek/deepseek-v4.1-flash-1017", "digitalocean"),
+}
 
 
 class PresupuestoLaboratorio(RuntimeError):
@@ -41,7 +49,7 @@ class Medidor:
         with closing(sqlite3.connect(self.archivo)) as db, db:
             db.execute("begin immediate")
             ocupado, incierto = db.execute("select coalesce(sum(coalesce(real,reserva)),0),coalesce(sum(case when real is null then reserva else 0 end),0) from intentos").fetchone()
-            if ocupado + unidades > ESCALA or Decimal(incierto+unidades)/ESCALA > disponible:
+            if ocupado + unidades > _unidades(TOPE_USD) or Decimal(incierto+unidades)/ESCALA > disponible:
                 raise PresupuestoLaboratorio("El saldo no admite otra llamada")
             return db.execute("insert into intentos(reserva) values(?)",(unidades,)).lastrowid
 
@@ -74,16 +82,19 @@ class LimiteOpenRouter:
         tarifas = [p, *p.get("overrides", [])]
         if any(_usd(t.get("request",0)) != 0 for t in tarifas):
             raise PresupuestoLaboratorio("El endpoint cobra por solicitud")
-        if any(set(t) - campos - {"min_prompt_tokens"} for t in tarifas[1:]):
+        filtros = {"min_prompt_tokens"}
+        if (self.modelo, self.proveedor) == ("deepseek/deepseek-v4.1-flash-1017", "deepseek"):
+            filtros |= {"utc_days", "utc_start", "utc_end"}
+        if any(set(t) - campos - filtros for t in tarifas[1:]):
             raise PresupuestoLaboratorio("Tramo tarifario no acotado")
-        campos_entrada = ("prompt","input_cache_read")
-        if not (self.modelo.startswith("anthropic/") and self.proveedor == "anthropic"):
-            campos_entrada += ("input_cache_write","input_cache_write_1h")
-        self.texto_acotado = self.limites != (MAX_SALIDA, MAX_SALIDA_COMPLEJA) and self.proveedor == "openai" and self.modelo in {
-            "openai/gpt-6-luna", "openai/gpt-6.2-sol",
-        }
+        campos_entrada = ("prompt", "input_cache_read", "input_cache_write", "input_cache_write_1h")
+        self.texto_acotado = self.limites != (MAX_SALIDA, MAX_SALIDA_COMPLEJA) and (
+            self.modelo, self.proveedor
+        ) in RUTAS_TEXTO_ACOTADO
+        if not self.texto_acotado and self.modelo.startswith("anthropic/") and self.proveedor == "anthropic":
+            campos_entrada = ("prompt", "input_cache_read")
         self.umbral_tarifa = None
-        if self.texto_acotado and len(tarifas) > 1:
+        if self.texto_acotado and tarifas[1:] and all(set(t) - campos == {"min_prompt_tokens"} for t in tarifas[1:]):
             if any(not isinstance(t.get("min_prompt_tokens"), int) or t["min_prompt_tokens"] <= 0 for t in tarifas[1:]):
                 raise PresupuestoLaboratorio("Umbral de tarifa no verificable")
             self.umbral_tarifa = min(t["min_prompt_tokens"] for t in tarifas[1:])
@@ -103,7 +114,7 @@ class LimiteOpenRouter:
         doc = await self.control.get("/key")
         doc.raise_for_status()
         dato = doc.json()["data"]
-        if (dato.get("limit") is None or _usd(dato["limit"]) > 1 or dato.get("limit_reset") is not None
+        if (dato.get("limit") is None or _usd(dato["limit"]) > TOPE_USD or dato.get("limit_reset") is not None
                 or dato.get("is_management_key") or _usd(dato.get("byok_usage",0))):
             raise PresupuestoLaboratorio("La credencial no acredita un límite independiente, acumulado y sin BYOK")
         return _usd(dato.get("limit_remaining"))
@@ -130,7 +141,7 @@ class LimiteOpenRouter:
                 or len(request.content) + cuerpo["max_tokens"] + 4096 > self.contexto):
             raise PresupuestoLaboratorio("La solicitud excede el contrato de costo comprobado")
         # Un byte por token más margen de serialización del proveedor. Solo para
-        # esta ruta textual acreditada. Las imágenes conservan la cota completa.
+        # las rutas textuales enumeradas. Las imágenes conservan la cota completa.
         entrada = self.contexto
         if self.texto_acotado:
             if any(not isinstance(m.get("content"), (str, type(None))) for m in cuerpo["messages"]):

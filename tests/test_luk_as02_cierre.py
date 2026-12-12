@@ -19,21 +19,23 @@ async def test_presupuesto_acumulado_comparte_reservas_y_conserva_incertidumbre(
     a = Medidor(archivo)
     b = Medidor(archivo)
     solicitudes = await asyncio.gather(
-        asyncio.to_thread(a.reservar, Decimal(".6"), Decimal("1")),
-        asyncio.to_thread(b.reservar, Decimal(".6"), Decimal("1")),
+        asyncio.to_thread(a.reservar, Decimal("1.6"), Decimal("3")),
+        asyncio.to_thread(b.reservar, Decimal("1.6"), Decimal("3")),
         return_exceptions=True,
     )
     aprobado = next(x for x in solicitudes if isinstance(x,int))
     assert sum(isinstance(x,PresupuestoLaboratorio) for x in solicitudes) == 1
-    b.conciliar(aprobado,Decimal(".25"))
+    b.conciliar(aprobado,Decimal("1.25"))
     b.conciliar(aprobado,Decimal("0"))
-    a.reservar(Decimal(".55"),Decimal(".75"))
+    a.reservar(Decimal("1.55"),Decimal("1.75"))
     with pytest.raises(PresupuestoLaboratorio):
-        Medidor(archivo).reservar(Decimal(".21"),Decimal(".75"))
+        Medidor(archivo).reservar(Decimal(".21"),Decimal("1.75"))
 
 
 async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
     contador = 0
+    saldo_proveedor = Decimal("1")
+    periodo = "daily"
     limite = LimiteOpenRouter("clave-ficticia","sintetico",tmp_path/"ledger.sqlite")
     await limite.control.aclose()
 
@@ -41,7 +43,7 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
         nonlocal contador
         ruta=req.url.path
         if ruta.endswith("/key"):
-            return httpx.Response(200,json={"data":{"limit":1,"limit_remaining":1,"limit_reset":None}})
+            return httpx.Response(200,json={"data":{"limit":3,"limit_remaining":str(saldo_proveedor),"limit_reset":periodo}})
         if ruta.endswith("/endpoints"):
             return httpx.Response(200,json={"data":{"endpoints":[{
                 "tag":"sintetico","context_length":1_000_000,"max_completion_tokens":16384,
@@ -52,6 +54,9 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
 
     transporte=httpx.MockTransport(responder)
     async with httpx.AsyncClient(base_url=BASE,transport=transporte) as limite.control:
+        with pytest.raises(PresupuestoLaboratorio, match="acumulado"):
+            await limite.comprobar()
+        periodo = None
         await limite.comprobar()
         hooks={"request":[limite.antes],"response":[limite.despues]}
         async with httpx.AsyncClient(transport=transporte,event_hooks=hooks) as cliente:
@@ -381,3 +386,159 @@ def test_recuperacion_conserva_recibo_de_consulta_tras_error_independiente():
     runtime.comercial_ultimo_resultado = {"ok":False, "error":"memoria_sin_evidencia"}
     instruccion = runtime.comercial_recuperacion()
     assert "consulta_registrada" in instruccion and "seguimientoSolicitado" in instruccion
+
+
+async def test_consulta_y_aviso_en_un_recibo_sin_folio_historico(respx_mock):
+    crm = CrmClient("http://crm.test", "synthetic-key")
+    try:
+        respx_mock.get("http://crm.test/api/bot/comercial").respond(200,json={
+            "cotizaciones":[], "seguimientoConsultas":True,"evidenciaAvisoResolucion":True,
+        })
+        post=respx_mock.post("http://crm.test/api/bot/comercial").respond(200,json={
+            "consultaId":"inventario","proyecto":"Taller Norte","estado":"pendiente",
+            "resultadoNegocio":"consulta_registrada","avisoResultado":"registrado","seguimientoSolicitado":True,
+        })
+        runtime=ComercialTools(crm,"hilo","d","m",enabled=True,
+            inbound_text="¿Podrían revisar el inventario? Les autorizo avisarme por WhatsApp.")
+        await runtime.iniciar([])
+        runtime.cotizacion_consultada=("abcdef",1)
+        respuesta=await runtime.execute("comercial_consulta_interna",{
+            "proyecto":"Taller Norte","tipo":"alcance","consulta":"Revisar integración de inventario",
+            "avisoResolucion":{"canal":"whatsapp","asunto":"revisar el inventario",
+                              "autorizacion":"Les autorizo avisarme por WhatsApp"},
+        },"tc")
+        assert respuesta["data"]["seguimientoSolicitado"]
+        assert json.loads(post.calls[0].request.content)["mensajeOrigenId"] == "m"
+        assert post.call_count == 1
+        salida=await runtime.finalizar("Podemos preparar primero un flujo sencillo y luego evaluar el inventario.")
+        assert "folio" not in salida.lower()
+        assert "flujo sencillo" in salida
+    finally:
+        await crm.aclose()
+
+
+def test_mismo_importe_en_presupuesto_y_precio_se_verifica_por_ocurrencia():
+    runtime=ComercialTools(None,"hilo","d","m",enabled=True,inbound_text="Quiero comparar alternativas.")
+    runtime.importes_confirmados.add(149900)
+    runtime.presupuestos_cliente.add(250000)
+    respuesta=runtime.respuesta_verificada("Tendría sentido invertir más de tus $2,500. El precio es $2,500.")
+    assert respuesta == "Tendría sentido invertir más de tus $2,500. El precio es importe por confirmar."
+
+
+def test_respaldo_conserva_recibos_de_consultas_independientes():
+    runtime=ComercialTools(None,"hilo","d","m",enabled=True)
+    runtime.operaciones_confirmadas={
+        "uno":{"ok":True,"data":{"consultaId":"interno-a","proyecto":"Inventario",
+              "resultadoNegocio":"consulta_registrada","seguimientoSolicitado":True}},
+        "dos":{"ok":True,"data":{"consultaId":"interno-b","proyecto":"Fotografía",
+              "resultadoNegocio":"consulta_ampliada"}},
+    }
+    respaldo=runtime.respaldo_cuota()
+    assert "Registré la consulta de Inventario" in respaldo
+    assert "Amplié la consulta de Fotografía" in respaldo
+    assert respaldo.count("permiso")==1
+    assert "interno-" not in respaldo
+    salida=runtime.respuesta_verificada(
+        "En Inventario podemos empezar con una prueba. El aviso por WhatsApp todavía no quedó autorizado. "
+        "Para Fotografía falta confirmar disponibilidad. No solicité aviso por WhatsApp para esta consulta."
+    )
+    assert "empezar con una prueba" in salida and "falta confirmar disponibilidad" in salida
+    assert "todavía no quedó autorizado" not in salida
+    assert "Registré tu permiso para avisarte por WhatsApp sobre Inventario" in salida
+    assert "WhatsApp sobre Fotografía" not in salida
+
+
+async def test_memoria_de_rafaga_acredita_cada_hecho_en_su_mensaje(respx_mock):
+    crm=CrmClient("http://crm.test","synthetic-key")
+    try:
+        post=respx_mock.post("http://crm.test/api/bot/comercial").mock(
+            side_effect=[
+                httpx.Response(200,json={"resultadoNegocio":"memoria_actualizada","datos":1}),
+                httpx.Response(200,json={"resultadoNegocio":"memoria_actualizada","datos":1}),
+            ]
+        )
+        runtime=ComercialTools(crm,"hilo","d","m2",enabled=True,
+            inbound_text="vendo tamales",fragmentos=(("m1","vendo tamales"),("m2","que me marquen")))
+        runtime.ecp_disponible=True
+        datos=[{"campo":"giro","clase":"hecho_cliente","evidencia":"vendo tamales"},
+               {"campo":"preferencia","clase":"hecho_cliente","evidencia":"que me marquen"}]
+        salida=await runtime.execute("comercial_memoria",{"datos":datos},"memoria")
+        assert salida["data"]["datos"]==2
+        assert [json.loads(c.request.content)["mensajeOrigenId"] for c in post.calls]==["m1","m2"]
+    finally:
+        await crm.aclose()
+
+
+async def test_herramienta_consolidada_de_consulta_mantiene_facultades(respx_mock):
+    crm=CrmClient("http://crm.test","synthetic-key")
+    try:
+        runtime=ComercialTools(crm,"hilo","d","m",enabled=True,inbound_text="Queremos evaluar el inventario")
+        runtime.consultas=[{"id":"consulta","proyecto":"Taller Norte","tipo":"alcance","estado":"pendiente"}]
+        herramientas=[t["function"]["name"] for t in runtime.schemas()]
+        assert "comercial_consulta" in herramientas
+        assert not {"comercial_consulta_interna","comercial_consultar_interna","comercial_consulta_seguimiento"} & set(herramientas)
+        resultado=await runtime.execute("comercial_consulta",{"operacion":"retomar","proyecto":"Taller Norte"},"leer")
+        assert resultado["data"]["consultaId"]=="consulta"
+        rechazo=await runtime.execute("comercial_consulta",{"operacion":"retomar","proyecto":"Taller Norte","avisoResolucion":{}},"intento")
+        assert not rechazo["ok"]
+    finally:
+        await crm.aclose()
+
+
+def test_pedidos_del_negocio_no_se_confunden_con_una_contratacion_de_modonext():
+    runtime=ComercialTools(None,"hilo","d","m",enabled=True,inbound_text="Se me pierden pedidos.")
+    asesoramiento="Primero separaría las consultas de los pedidos confirmados. La idea sería que los pedidos queden registrados."
+    assert runtime.respuesta_verificada(asesoramiento)==asesoramiento
+    assert "todavía no quedó confirmada" in runtime.respuesta_verificada("Tu pedido está listo.")
+
+
+async def test_posponer_con_recibo_y_evidencia_del_fragmento_original(respx_mock):
+    crm=CrmClient("http://crm.test","synthetic-key")
+    try:
+        post=respx_mock.post("http://crm.test/api/bot/comercial").respond(
+            200,json={"resultadoNegocio":"propuesta_pospuesta","cotizacionId":"web","version":1,"estado":"pospuesta"})
+        runtime=ComercialTools(crm,"hilo","d","m2",enabled=True,fragmentos=(
+            ("m1","Deja la web para después"),("m2","¿Cuánto cuesta la tarjeta?")))
+        args={"operacion":"posponer","cotizacionId":"web","version":1,"evidencia":"Deja la web para después"}
+        sin_capacidad=await runtime.execute("comercial_continuidad_propuesta",args,"sin")
+        assert sin_capacidad["error"]=="no_disponible"
+        runtime.continuidad_propuestas=True
+        rechazo=await runtime.execute("comercial_continuidad_propuesta",{**args,"evidencia":"Texto no presente"},"falsa")
+        assert rechazo["error"]=="decision_sin_evidencia"
+        assert runtime.respaldo_cuota() is None
+        salida=await runtime.execute("comercial_continuidad_propuesta",args,"real")
+        assert salida["ok"]
+        assert len(post.calls)==1
+        assert json.loads(post.calls.last.request.content)["mensajeOrigenId"]=="m1"
+        assert "en pausa" in runtime.respaldo_cuota()
+    finally:
+        await crm.aclose()
+
+
+async def test_referencia_implicita_orienta_el_ecp_y_no_habilita_mutaciones(respx_mock):
+    crm=CrmClient("http://crm.test","synthetic-key")
+    try:
+        respx_mock.get("http://crm.test/api/bot/comercial").respond(200,json={
+            "cotizaciones":[],"seguimientoConsultas":True,"consultas":[
+                {"id":"interno","proyecto":"Taller Norte","tipo":"alcance","estado":"pendiente"}],
+            "ecp":{"memoria":[
+                {"proyecto":"Bazar Sur","campo":"presupuesto","clase":"hecho_cliente","valor":"$500"},
+                {"proyecto":"Taller Norte","campo":"siguiente_paso","clase":"hecho_cliente","valor":"primero revisar inventario"},
+            ]},
+        })
+        runtime=ComercialTools(crm,"hilo","d","m",enabled=True,inbound_text="¿Y lo de antes cómo va?")
+        mensajes=[{"role":"user","content":"Para Taller Norte prefiero revisar inventario."},
+                 {"role":"assistant","content":"Podemos empezar por ahí."},
+                 {"role":"user","content":"¿Y lo de antes cómo va?"}]
+        await runtime.iniciar(mensajes)
+        ecp=next(m["content"] for m in mensajes if m["content"].startswith("Memoria comercial"))
+        assert '"referenciaReciente":"Taller Norte"' in ecp
+        assert ecp.index("primero revisar inventario")<ecp.index("$500")
+        assert runtime.proyecto_mencionado is None
+        runtime.version_historica_consultada=True
+        res=await runtime.execute("comercial_consulta",{"operacion":"retomar","proyecto":"Taller Norte"},"r")
+        assert res["data"]["consultaId"]=="interno"
+        rechazo=await runtime.execute("comercial_aceptar",{"cotizacionId":"q","version":1},"no")
+        assert rechazo["error"]=="version_historica_solo_consulta"
+    finally:
+        await crm.aclose()

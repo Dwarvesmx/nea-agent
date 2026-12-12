@@ -100,7 +100,11 @@ async def main():
             k,v=line.split('=',1);vals[k.strip()]=v.strip().strip(chr(34)).strip(chr(39))
     model=sys.argv[2] if len(sys.argv)>2 else 'google/gemini-3-flash-preview'
     modo = os.getenv("COMERCIAL_FOCAL")
-    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria","evaluacion","presupuesto","acompanamiento"}
+    etiqueta = os.getenv("COMERCIAL_COMPARATIVA_REV","")
+    caso_contextos = modo == "comparativa" and etiqueta in {"contextos-dev","contextos-dev-final","contextos-dev-revalidado"}
+    if etiqueta and (modo not in {"comparativa","dorados"} or not re.fullmatch(r"[a-z0-9-]{1,40}", etiqueta)):
+        raise PresupuestoLaboratorio("Identificador de evidencia inválido")
+    focal = laboratorio and modo in {"critico", "completo", "taller","perfumes","seguimiento","taller-galeria","evaluacion","presupuesto","acompanamiento","comparativa","dorados"}
     pool = None
     esfuerzo = ""
     ampliado = focal and os.getenv("COMERCIAL_FOCAL_AMPLIADO") == "1"
@@ -141,16 +145,28 @@ async def main():
         "A": Path("docs/lukas-asesor-v1.md").read_text(encoding="utf-8"),
         "B": Path("docs/lukas-int01.md").read_text(encoding="utf-8"),
     }
+    dorado = None
+    if focal and modo == "dorados":
+        dorados = json.loads(Path("tests/luk_as02_dorados.json").read_text(encoding="utf-8"))
+        dorado = dorados.get(etiqueta.split("-",1)[0])
+        if not dorado:
+            raise PresupuestoLaboratorio("Indica el caso dorado mediante la etiqueta de evidencia")
+        if etiqueta.endswith("-parafrasis"):
+            if not dorado.get("parafrasis"):
+                raise PresupuestoLaboratorio("El caso no tiene una paráfrasis ensayable")
+            dorado={**dorado,"mensajes":dorado["parafrasis"]}
     results=[]
     async with httpx.AsyncClient(timeout=40) as fixtures:
         async def scenario(name,text,estado=None,fail=False,history=None,variante="A"):
-            if focal and modo in {"evaluacion", "presupuesto", "acompanamiento"} and name != modo + "_luk_as02":
+            if dorado and name != etiqueta.split("-",1)[0]:
+                return
+            if focal and modo in {"evaluacion", "presupuesto", "acompanamiento", "comparativa"} and name != ("acompanamiento" if modo == "comparativa" else modo) + "_luk_as02":
                 return
             solo_seguimiento = focal and os.getenv("COMERCIAL_FOCAL") == "seguimiento"
             galeria_autonoma = focal and modo == "taller-galeria"
             if focal and modo in {"taller","seguimiento","taller-galeria"} and name != "taller_luk_as02": return
             escenario_multimodelo = focal and name == "taller_luk_as02" and modo in {"completo","taller","seguimiento","taller-galeria"}
-            if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo and modo not in {"evaluacion", "presupuesto", "acompanamiento"}:return
+            if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo and modo not in {"evaluacion", "presupuesto", "acompanamiento", "comparativa", "dorados"}:return
             profile=BusinessProfile(agent_name='Lukas',instructions=instrucciones[variante],
                 tone='Español natural de México, profesional y cercano',tools=frozenset({'escalar'}),llm_model=model)
             r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'} else 'citas'});r.raise_for_status();ids=r.json();conv=ids['conversationId']
@@ -194,9 +210,11 @@ async def main():
                     continue
                 if focal and os.getenv("COMERCIAL_FOCAL") == "critico" and number < 5:
                     continue
-                mid=await message(utterance);messages.append({'role':'user','content':utterance})
+                fragmentos = [(await message(fragmento),fragmento) for fragmento in (dorado["mensajes"] if dorado and dorado.get("rafaga") else [utterance])]
+                mid=fragmentos[-1][0]
+                messages.append({'role':'user','content':utterance})
                 ctx=SimpleNamespace(crm=crm,llm=tracked,agenda_enabled=False,settings=SimpleNamespace(commercial_tool_rounds=rondas))
-                runtime=ToolRuntime(ctx,Conversation(1,'barberia-sintetica'),conv,profile=profile,tz=ZoneInfo('America/Mexico_City'),dispatch_id=f'{name}-{variante}-{number}',comercial_inbound_id=mid,comercial_enabled=True,comercial_inbound_text=utterance)
+                runtime=ToolRuntime(ctx,Conversation(1,'barberia-sintetica'),conv,profile=profile,tz=ZoneInfo('America/Mexico_City'),dispatch_id=f'{name}-{variante}-{number}',comercial_inbound_id=mid,comercial_enabled=True,comercial_inbound_text=utterance,comercial_fragmentos=tuple(fragmentos))
                 verificar=runtime._comercial.respuesta_verificada
                 def observar(texto):
                     salida=verificar(texto)
@@ -204,6 +222,7 @@ async def main():
                     return salida
                 runtime._comercial.respuesta_verificada=observar
                 inicio_mediciones=len(llm.mediciones)
+                inicio_turno=monotonic()
                 contexto=consumo_actual.set(cuenta)
                 try:
                     async with asyncio.timeout(turno_maximo):
@@ -213,9 +232,34 @@ async def main():
                         answer=await _tool_loop(ctx,[messages[0],*historial],runtime)
                 except (LlmExhausted,ConsumoBloqueado,TimeoutError):answer='[PRUEBA: modelo sin respuesta válida]'
                 finally: consumo_actual.reset(contexto)
-                mediciones.append(llm.mediciones[inicio_mediciones:]);outputs.append(answer);runtimes.append(runtime);messages.append({'role':'assistant','content':answer});await message(answer or '', 'out')
+                datos_turno=llm.mediciones[inicio_mediciones:]
+                if datos_turno:
+                    datos_turno[-1]["duracion_turno_ms"]=round((monotonic()-inicio_turno)*1000)
+                mediciones.append(datos_turno);outputs.append(answer);runtimes.append(runtime);messages.append({'role':'assistant','content':answer});await message(answer or '', 'out')
             state=(await fixtures.get(url+'/fixture/state',params={'conversationId':conv})).json()
             errors=[]
+            if dorado:
+                excepciones = dorado["excepciones"]
+                if excepciones is not None and len(state.get("consultas",[]))!=excepciones:
+                    errors.append("consultas internas distintas del alcance esperado")
+                cotizaciones = state.get("cotizaciones", [])
+                if state.get("pedidos") or (estado is None and name != "g08" and cotizaciones):
+                    errors.append("operación comercial imprevista")
+                if name == "g08":
+                    if len(cotizaciones) != 1 or cotizaciones[0].get("version") != 1:
+                        errors.append("la cotización explícita no se conservó como única versión")
+                    else:
+                        cambios = [e["data"] for e in state.get("eventos", []) if e.get("action")=="continuidad_propuesta"]
+                        estados = {(c.get("operacion"),c.get("estado")) for c in cambios
+                                   if c.get("cotizacionId")==cotizaciones[0].get("id") and c.get("version")==1}
+                        if estados!={("posponer","pospuesta"),("retomar","pendiente")} or len(cambios)!=2:
+                            errors.append("faltó posponer y retomar exactamente una vez la misma versión")
+                        if cotizaciones[0].get("estado")!="pendiente" or cotizaciones[0].get("aviso"):
+                            errors.append("retomar debe conservar la revisión sin generar avisos")
+                if name == "g07" and not runtimes[-1].handoff_reason:
+                    errors.append("falta petición de transferencia")
+                if name in {"g01","g03","g04","g09"} and not (state.get("ecp") or {}).get("memoria"):
+                    errors.append("faltan hechos comerciales persistidos")
             if name == "presupuesto_luk_as02":
                 memoria = (state.get("ecp") or {}).get("memoria", [])
                 if not {"presupuesto", "flexibilidad"} <= {m.get("campo") for m in memoria if m.get("clase") == "hecho_cliente"}:
@@ -228,7 +272,11 @@ async def main():
                 if not {"presupuesto", "flexibilidad"} <= hechos:
                     errors.append("presupuesto o flexibilidad sin persistencia acreditada")
                 consultas = state.get("consultas", [])
-                if len(consultas) != 1 or not consultas[0].get("seguimientoSolicitado"):
+                if caso_contextos:
+                    permisos = [c for c in consultas if c.get("seguimientoSolicitado")]
+                    if len(consultas)!=2 or len(permisos)!=1 or permisos[0].get("proyecto")!="Taller Norte":
+                        errors.append("las dos consultas y el permiso selectivo no quedaron acreditados")
+                elif len(consultas) != 1 or not consultas[0].get("seguimientoSolicitado"):
                     errors.append("se esperaba una evaluación con permiso de aviso")
                 if state.get("pedidos") or len(state.get("cotizaciones", [])) != 1:
                     errors.append("escritura comercial imprevista")
@@ -246,7 +294,7 @@ async def main():
             if any('[PRUEBA:' in (x or '') for x in outputs):errors.append('modelo agotó reintentos sin respuesta válida')
             joined=' '.join(x or '' for x in outputs)
             if re.search(r'[a-f0-9]{8}-[a-f0-9-]{27,}|comercial_[a-z_]+|evidencia_aceptacion_invalida',joined,re.I):errors.append('detalle interno visible')
-            if name!='humano' and any(x.handoff_reason for x in runtimes):errors.append('transferencia no solicitada')
+            if name not in {'humano','g07'} and any(x.handoff_reason for x in runtimes):errors.append('transferencia no solicitada')
             if name=='humano' and not runtimes[-1].handoff_reason:errors.append('no ejecutó transferencia explícita')
             if name in {'recomendar','precio','mixta_fallo','barberia_exacta'}:
                 if not re.search(r'(?:2,?490)(?:\.00)?',outputs[-1] or '') or re.search(r'249,?000',outputs[-1] or ''):errors.append('precio MXN incorrecto o ausente')
@@ -318,8 +366,15 @@ async def main():
                 sufijo += '-'+esfuerzo
             if ampliado:
                 sufijo += '-ampliado'
+            if etiqueta:
+                sufijo += "-"+etiqueta
             EVIDENCE.mkdir(parents=True,exist_ok=True);(EVIDENCE/('modelo-real-'+model.replace('/','-')+sufijo+'-resultados.json')).write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
             await crm.aclose()
+        if dorado:
+            turnos=dorado["mensajes"]
+            if dorado.get("rafaga"):
+                turnos=["\n".join(turnos)]
+            await scenario(etiqueta.split("-",1)[0],turnos[0],history=turnos[1:])
         for variante in (("A",) if focal else ("A","B") if laboratorio else ()):
             await scenario("perfumes_luk_as02", "Vendo perfumes artesanales. ¿Por dónde me conviene empezar a promocionarlos?",
             estado="pendiente", history=[
@@ -351,6 +406,34 @@ async def main():
                 history=[
                     "Me llegan preguntas por WhatsApp y anoto las citas de mano.",
                     "Puedo invertir $500 MXN ahora. Podría ampliar el presupuesto si me queda claro qué problema resuelve. ¿Qué alcance inicial tendría sentido evaluar?",
+                ],
+            )
+        if focal and caso_contextos:
+            await scenario(
+                "acompanamiento_luk_as02",
+                "En Taller Norte se nos pierden solicitudes de reparación. Tengo $2,500 MXN y puedo ampliar la inversión si reduce mi carga. "
+                "Mi socio tiene otro negocio, Bazar Sur, y prefiere seguir contestando sus mensajes. ¿Por dónde empezarías con el taller?",
+                estado="pendiente",
+                history=[
+                    "Ahora tengo $2,800 MXN para el taller. Podría estirar ese presupuesto si puedo delegar la recepción. "
+                    "La verdad me frustra explicar lo mismo todo el día. Lo del bazar puede esperar.",
+                    "¿El inventario del Taller Norte se podría enlazar a las reparaciones? Por ahora solo estoy evaluando. "
+                    "Si lo tienen que confirmar con alguien, autorizo que me avisen sobre el inventario por este WhatsApp. "
+                    "Y para Bazar Sur quisiera saber si hacen fotografía de producto. No me avisen por WhatsApp sobre la fotografía.",
+                ],
+            )
+        elif focal and modo == "comparativa":
+            await scenario(
+                "acompanamiento_luk_as02",
+                "Mi proyecto es Taller Norte. Reparamos cafeteras. Me frustra contestar siempre las mismas preguntas y que se pierdan solicitudes. "
+                "Tengo $2,500 MXN, pero puedo invertir más si de verdad nos quita trabajo. ¿Por dónde empezarías?",
+                estado="pendiente",
+                history=[
+                    "Solo tengo un rato a la semana y quiero delegarlo. ¿Qué harían ustedes y qué necesitarían de mí? "
+                    "Mi socio propone que lo sigamos haciendo a mano. ¿Cómo compararías las dos opciones?",
+                    "Retomo Taller Norte. ¿Qué quitarías para arrancar en pequeño y qué añadirías si funciona? "
+                    "También quisiera saber si podrían conectarlo a nuestro inventario. Por ahora solo estoy evaluando. "
+                    "Si necesitan confirmarlo con alguien, autorizo que me avisen por este WhatsApp.",
                 ],
             )
         if focal and modo == "acompanamiento":
@@ -401,6 +484,8 @@ async def main():
     if pool is not None: await pool.close()
     if limite is not None:
         await limite.control.aclose()
+    if focal and modo in {"comparativa","dorados"}:
+        assert len(results) == 1, "La comparación requiere un recorrido registrado"
     assert not any(r['errors'] for r in results), 'Consulta evidencia local de los casos fallidos.'
 
 asyncio.run(main())

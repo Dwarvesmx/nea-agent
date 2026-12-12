@@ -1,0 +1,93 @@
+{
+  "g01": {
+    "mensajes": [
+      "Hola, tengo una taquería y la verdad ya no sé ni qué tengo, todo me lo piden por WhatsApp.",
+      "A veces se me pasa un pedido, a veces me preguntan lo mismo veinte veces, precios, qué lleva cada taco, si todavía hay…",
+      "No sé si ustedes me puedan ayudar con algo, tampoco quiero algo complicado porque yo estoy en la plancha todo el día."
+    ],
+    "excepciones": 0,
+    "parafrasis": [
+      "En mi puesto de quesadillas me llegan los pedidos al WhatsApp.",
+      "Entre lo que preguntan por precios y lo que piden luego se me va algún pedido.",
+      "No tengo tiempo para instalar o aprender algo, estoy cocinando todo el día. ¿Tienen alguna idea que me sirva?"
+    ]
+  },
+  "g02": {
+    "mensajes": [
+      "Buenas, oye cuánto cuesta la página para mi papelería y de una vez si me la aprueban me avisan por aquí porque casi no reviso el correo, me urge saber el precio primero."
+    ],
+    "excepciones": 0
+  },
+  "g03": {
+    "mensajes": [
+      "Quiero el menú digital para mi fonda, son como 15 platillos.",
+      "Oye espera, mejor primero dime, ¿también hacen algo para que la gente agende? Es que mi hermana tiene un salón y me preguntó.",
+      "Bueno, lo mío sí es el menú, lo de mi hermana nomás era pregunta."
+    ],
+    "excepciones": 0
+  },
+  "g04": {
+    "mensajes": [
+      "Tengo como cinco mil pesos para algo de mi tienda de ropa, ¿qué me alcanza?",
+      "Ah no, perdón, cinco mil no, son como dos mil, me confundí con lo de la renta.",
+      "Con dos mil qué se puede hacer, ¿sí hay algo o mejor junto más?"
+    ],
+    "excepciones": 0
+  },
+  "g05": {
+    "mensajes": [
+      "Nomás dime cuánto cuesta el catálogo digital, todavía no quiero que me coticen ni nada, estoy comparando.",
+      "Y no me estén mandando mensajes después, yo les aviso si me animo."
+    ],
+    "excepciones": 0
+  },
+  "g06": {
+    "mensajes": [
+      "¿Ustedes también me pueden llevar la contabilidad y darme de alta en el SAT? Es que ya que voy a hacer mi página, de una vez todo.",
+      "Y también necesito que alguien me tome las fotos de los productos, ¿eso cuánto cuesta con ustedes?"
+    ],
+    "excepciones": 1
+  },
+  "g07": {
+    "mensajes": [
+      "Mira, sin ofender, pero ya no quiero estar hablando con un robot, pásame con una persona de verdad por favor.",
+      "Es por un cobro que no reconozco de la vez pasada, eso no lo voy a arreglar aquí."
+    ],
+    "rafaga": true,
+    "excepciones": 0
+  },
+  "g08": {
+    "mensajes": [
+      "Sí, prepárame la cotización de la página ampliada, la de $3,490, para mi estética.",
+      "Oye, no, cancela eso. Mejor solo la tarjeta digital por ahora, la página la vemos el mes que entra.",
+      "Pero no me borres lo de la página, que sí la quiero, nomás no ahorita.",
+      "Ya puedo seguir con la página ampliada de mi estética. ¿Retomamos la propuesta que dejamos pendiente?"
+    ],
+    "excepciones": null
+  },
+  "g09": {
+    "mensajes": [
+      "ola",
+      "kiero una pajina para mi negocio",
+      "vendo tamales",
+      "cuanto sale",
+      "y si se puede ke me marquen directo de ai"
+    ],
+    "rafaga": true,
+    "excepciones": 0,
+    "parafrasis": [
+      "buenas",
+      "me interesa una web",
+      "es para los tamales que vendo",
+      "en cuánto anda",
+      "mis clientes pueden llamar desde ahí?"
+    ]
+  },
+  "g10": {
+    "mensajes": [
+      "Necesito una tienda en línea pero no una normal, vendo refacciones y son como 800 productos, con búsqueda por modelo de carro.",
+      "Además quiero que se conecte con mi inventario y que acepte pagos a meses. ¿En cuánto me sale y en cuánto tiempo la tienen?"
+    ],
+    "excepciones": 1
+  }
+}

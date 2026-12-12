@@ -484,6 +484,7 @@ class ToolRuntime:
         comercial_inbound_text: str | None = None,
         comercial_comprobantes: tuple[str, ...] = (),
         adjunto_sin_peticion: bool = False,
+        comercial_fragmentos: tuple[tuple[str, str], ...] = (),
     ) -> None:
         self._ctx = ctx
         self._dispatch_id = dispatch_id
@@ -500,7 +501,7 @@ class ToolRuntime:
         self._comercial = ComercialTools(
             ctx.crm, crm_conversation_id, dispatch_id or "", comercial_inbound_id or "",
             enabled=bool(comercial_enabled and dispatch_id and comercial_inbound_id), inbound_text=comercial_inbound_text,
-            comprobantes=comercial_comprobantes, zona=self._tz,
+            comprobantes=comercial_comprobantes, zona=self._tz, fragmentos=comercial_fragmentos,
         )
         self.comercial_ultimo_resultado: dict[str, Any] | None = None
         self._profile = profile or BusinessProfile()
@@ -536,7 +537,7 @@ class ToolRuntime:
             return None
         import json
         resultado='La última operación no quedó confirmada.' if self.comercial_ultimo_resultado.get('ok') is False else 'La última operación devolvió un resultado confirmado; conserva únicamente los hechos de ese resultado.'
-        return (resultado+' Responde de forma natural: explica brevemente esa limitación y atiende las preguntas comerciales con los datos comprobados. No repitas la operación ni pidas de nuevo un consentimiento ya expresado. No muestres identificadores ni códigos. Datos confirmados: '+json.dumps({'cotizacion':self._comercial.actual,'pedido':self._comercial.pedido,'consulta':self._comercial.consulta_interna,'resultado':self.comercial_ultimo_resultado},ensure_ascii=False))
+        return (resultado+' Responde de forma natural: explica brevemente esa limitación y atiende las preguntas comerciales con los datos comprobados. No repitas la operación ni pidas de nuevo un consentimiento ya expresado. No muestres identificadores ni códigos. Datos confirmados: '+json.dumps({'cotizacion':self._comercial.actual,'pedido':self._comercial.pedido,'consulta':self._comercial.consulta_interna,'consultas_confirmadas':self._comercial.recibos_consultas(),'resultado':self.comercial_ultimo_resultado},ensure_ascii=False))
 
     def respaldo_comercial(self) -> str:
         return self._comercial.respaldo_cuota() or (

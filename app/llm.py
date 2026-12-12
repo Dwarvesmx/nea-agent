@@ -350,6 +350,8 @@ class OpenAiLlm:
             texto_util = None
             herramientas = None
             extra: dict[str, Any] = {}
+            detener_por_presupuesto = False
+            espera_402 = None
             try:
                 kwargs: dict[str, Any] = {}
                 if tools:
@@ -396,6 +398,21 @@ class OpenAiLlm:
             except APIStatusError as exc:
                 status = exc.status_code
                 categoria = "error_http"
+                if status in {402, 403} and isinstance(exc.body, dict):
+                    error = exc.body.get("error", exc.body)
+                    meta = error.get("metadata") if isinstance(error, dict) else None
+                    if isinstance(meta, dict):
+                        fuente = meta.get("limit_source")
+                        if fuente in {"openrouter_credits", "openrouter_key_limit"}:
+                            detener_por_presupuesto = True
+                            categoria = "credito_cuenta" if fuente == "openrouter_credits" else "limite_clave"
+                        elif fuente == "openrouter_in_flight_budget" or meta.get("reason") == "in_flight_budget_exhausted":
+                            categoria = "presupuesto_en_curso"
+                            demora = exc.response.headers.get("retry-after", "")
+                            if attempt == 0 and demora.isascii() and demora.isdecimal() and 1 <= int(demora) <= 10:
+                                espera_402 = int(demora)
+                            else:
+                                detener_por_presupuesto = True
                 self._quiza_por_los_extras(exc)
             except APITimeoutError:
                 categoria = "timeout"
@@ -407,7 +424,7 @@ class OpenAiLlm:
 
             valida = categoria == "valida"
             corte_sin_respuesta = motivo_fin == "length" and not valida
-            agotado = not valida and (attempt == self.RETRIES or (corte_sin_respuesta and salida >= maximo))
+            agotado = not valida and (detener_por_presupuesto or attempt == self.RETRIES or (corte_sin_respuesta and salida >= maximo))
             registrar_llm(
                 "llm_intento", correlation_id=correlation_id, intento=attempt + 1,
                 modelo_solicitado=_modelo_para_log(self._model), modelo_respuesta=modelo_respuesta,
@@ -427,7 +444,7 @@ class OpenAiLlm:
                 ampliado = True
                 continue
             if not agotado:
-                await asyncio.sleep(2**attempt)  # 1 s, 2 s
+                await asyncio.sleep(espera_402 or 2**attempt)  # 1 s, 2 s cuando no hay Retry-After
         raise LlmExhausted(categoria, correlation_id=correlation_id)
 
     @staticmethod

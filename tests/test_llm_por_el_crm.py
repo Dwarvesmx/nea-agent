@@ -375,3 +375,25 @@ async def test_traza_llm_correlacionada_sin_datos_privados(
             assert privado not in caplog.text
     finally:
         await cliente._client.close()
+
+
+@pytest.mark.parametrize("fuente,esperados", [
+    ("openrouter_in_flight_budget",2),
+    ("openrouter_key_limit",1),
+    ("openrouter_credits",1),
+])
+async def test_reintento_monetario_acotado(fuente,esperados,respx_mock,monkeypatch):
+    from app.llm import LlmExhausted
+    async def no_esperar(_):
+        return None
+    monkeypatch.setattr("app.llm.asyncio.sleep",no_esperar)
+    def rechazo():
+        return httpx.Response(402,headers={"Retry-After":"2"},json={"error":{"message":"sintético","metadata":{"limit_source":fuente}}})
+    ruta=respx_mock.post("https://crm.test/v1/chat/completions").mock(side_effect=[rechazo() for _ in range(esperados)])
+    cliente=OpenAiLlm("fake","z-ai/glm-5.3-flash",base_url="https://crm.test/v1")
+    try:
+        with pytest.raises(LlmExhausted):
+            await cliente.complete([{"role":"user","content":"mensaje sintético"}])
+        assert ruta.call_count==esperados
+    finally:
+        await cliente._client.close()
