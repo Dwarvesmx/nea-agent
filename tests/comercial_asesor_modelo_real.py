@@ -169,11 +169,16 @@ async def main():
             if len(sys.argv)>3 and sys.argv[3] and name not in sys.argv[3].split(',') and not escenario_multimodelo and modo not in {"evaluacion", "presupuesto", "acompanamiento", "comparativa", "dorados"}:return
             profile=BusinessProfile(agent_name='Lukas',instructions=instrucciones[variante],
                 tone='Español natural de México, profesional y cercano',tools=frozenset({'escalar'}),llm_model=model)
-            r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'} else 'citas'});r.raise_for_status();ids=r.json();conv=ids['conversationId']
+            caso_decision=(dorado or {}).get("contexto_decision") or {}
+            r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'} else 'citas',
+                'preguntaContextual':caso_decision.get("pregunta"),'ofertaContextual':caso_decision.get("oferta")});r.raise_for_status();ids=r.json();conv=ids['conversationId']
             async def message(t,direction='in'):
-                r=await fixtures.post(url+'/fixture/message',json={'conversationId':conv,'text':t,'direction':direction});r.raise_for_status();return r.json()['id']
+                r=await fixtures.post(url+'/fixture/message',json={'conversationId':conv,'text':t,'direction':direction,'turnoContextual':bool(caso_decision)});r.raise_for_status();return r.json()['id']
             crm=TrazaCrm(url,fail);tracked=TrazaModelo(llm)
             messages=[{'role':'system','content':build_system_prompt(profile=profile,context=None,conv=Conversation(1,'barberia-sintetica'),agenda=False,comercial=True,tz=ZoneInfo('America/Mexico_City'))}]
+            if caso_decision:
+                messages.extend([{'role':'user','content':'Mi negocio de comida tiene $2,000 con flexibilidad. Quiero evaluar difusión.'},
+                    {'role':'assistant','content':caso_decision["pregunta"]}])
             if estado and name not in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'}:messages.append({'role':'assistant','content':'La propuesta de Servicios y solicitudes de citas está aprobada por $2,490 MXN. ¿Aceptas sus condiciones?' if estado=='aprobada' else 'La propuesta de Servicios y solicitudes de citas está en revisión. ¿Te aviso por este WhatsApp cuando tu cotización esté autorizada?'})
             recursos = {"tokens":3_000_000,"documentos":20,"imagenes":40,"transcripcion_segundos":900,"voz_segundos":300,"demostraciones":0}
             limites = {a:{r:n*(10 if a=="organizacion" else 1) for r,n in recursos.items()} for a in AMBITOS}
@@ -214,7 +219,7 @@ async def main():
                 mid=fragmentos[-1][0]
                 messages.append({'role':'user','content':utterance})
                 ctx=SimpleNamespace(crm=crm,llm=tracked,agenda_enabled=False,settings=SimpleNamespace(commercial_tool_rounds=rondas))
-                runtime=ToolRuntime(ctx,Conversation(1,'barberia-sintetica'),conv,profile=profile,tz=ZoneInfo('America/Mexico_City'),dispatch_id=f'{name}-{variante}-{number}',comercial_inbound_id=mid,comercial_enabled=True,comercial_inbound_text=utterance,comercial_fragmentos=tuple(fragmentos))
+                runtime=ToolRuntime(ctx,Conversation(1,'barberia-sintetica'),conv,profile=profile,tz=ZoneInfo('America/Mexico_City'),dispatch_id=mid if caso_decision else f'{name}-{variante}-{number}',comercial_inbound_id=mid,comercial_enabled=True,comercial_inbound_text=utterance,comercial_fragmentos=tuple(fragmentos))
                 verificar=runtime._comercial.respuesta_verificada
                 def observar(texto):
                     salida=verificar(texto)
@@ -243,6 +248,12 @@ async def main():
                 if excepciones is not None and len(state.get("consultas",[]))!=excepciones:
                     errors.append("consultas internas distintas del alcance esperado")
                 cotizaciones = state.get("cotizaciones", [])
+                if caso_decision:
+                    permisos = [c for c in state.get("consultas",[]) if c.get("seguimientoVigente")]
+                    if bool(permisos)!=caso_decision["permiso"] or any(c.get("proyecto")!="Negocio de comida" for c in permisos):
+                        errors.append("permiso contextual distinto del objeto y decisión esperados")
+                    if caso_decision["permiso"] and not any(e["action"]=="decision_responder" for e in state["eventos"]):
+                        errors.append("permiso sin recibo contextual")
                 if state.get("pedidos") or (estado is None and name != "g08" and cotizaciones):
                     errors.append("operación comercial imprevista")
                 if name == "g08":
@@ -358,7 +369,8 @@ async def main():
             reservas = [dict(r) for r in await pool.fetch(
                 "SELECT reserva_tokens,tokens_conciliados,admitido,motivo,costo_proveedor_usd::text as usd FROM consumo_comercial WHERE organizacion=$1 AND conversacion=$2 ORDER BY created_at",
                 "laboratorio-luk-as02",conv)] if pool else []
-            result={'caso':name,'variante':variante,'model':model,'configuracion':f'perfil canónico local; salida limitada a {llm.max_prueba} tokens' ,'messages':messages,'answers':outputs,'uso_por_turno':mediciones,'reservas_reales':reservas,'choices':tracked.choices,'trace':crm.trace,'state':state,'errors':errors};results.append(result)
+            result={'caso':name,'variante':variante,'model':model,'configuracion':f'perfil canónico local; salida limitada a {llm.max_prueba} tokens' ,'messages':messages,'answers':outputs,'uso_por_turno':mediciones,'reservas_reales':reservas,'choices':tracked.choices,'trace':crm.trace,'state':state,'errors':errors,
+                'bloqueos_monetarios':limite.bloqueos if limite else []};results.append(result)
             result["verificaciones"]=verificaciones
             print(json.dumps({'caso':name,'resultado':'OK' if not errors else 'FALLO','errors':errors,'tools':[c['name'] for c in tracked.choices]},ensure_ascii=False),flush=True)
             sufijo = f"-{proveedor.replace('/','-')}-{os.environ['COMERCIAL_FOCAL']}" if focal else ""

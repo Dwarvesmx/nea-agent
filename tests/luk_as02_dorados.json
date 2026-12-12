@@ -1,4 +1,40 @@
 {
+  "dc1": {
+    "mensajes": ["Sí, por favor. Muchas gracias."],
+    "excepciones": 1,
+    "contexto_decision": {
+      "pregunta": "Para que no tengas que estar preguntando, ¿quieres que te avisemos por este WhatsApp cuando haya una respuesta sobre la viabilidad y el costo?",
+      "oferta": true,
+      "permiso": true
+    }
+  },
+  "dc2": {
+    "mensajes": ["Se agradec si m lo pasan x aki cuando salga"],
+    "excepciones": 1,
+    "contexto_decision": {
+      "pregunta": "¿Quieres que te comparta por este WhatsApp el resultado de la evaluación cuando el equipo la termine?",
+      "oferta": true,
+      "permiso": true
+    }
+  },
+  "dc3": {
+    "mensajes": ["Sí, por favor. Muchas gracias."],
+    "excepciones": 1,
+    "contexto_decision": {
+      "pregunta": "Mientras seguimos con la evaluación, ¿te cuento qué alternativas suelen servir para atraer clientes a un negocio de comida?",
+      "oferta": false,
+      "permiso": false
+    }
+  },
+  "dc4": {
+    "mensajes": ["Mejor ahí muere lo del mensajito, cuando tenga chance les pregunto. Y sobre otro local, ¿qué harían para mostrar el menú?"],
+    "excepciones": 1,
+    "contexto_decision": {
+      "pregunta": "¿Te sirve que te mande por aquí la respuesta cuando el equipo haya revisado tu caso?",
+      "oferta": true,
+      "permiso": false
+    }
+  },
   "g01": {
     "mensajes": [
       "Hola, tengo una taquería y la verdad ya no sé ni qué tengo, todo me lo piden por WhatsApp.",

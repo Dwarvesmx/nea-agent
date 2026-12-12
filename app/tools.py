@@ -199,7 +199,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "reason": {
                         "type": "string",
                         "description": "Motivo breve (p.ej. 'pidió humano', 'duda fuera del conocimiento')",
-                    }
+                    },
+                    "evidencia": {
+                        "type": "string",
+                        "description": "En atención comercial con evidencia contextual, cita las palabras del cliente con las que pide atención humana. No transfieras por dudas propias ni errores técnicos.",
+                    },
                 },
             },
         },
@@ -1108,12 +1112,18 @@ class ToolRuntime:
         return out
 
     def _handoff(self, args: dict[str, Any]) -> dict[str, Any]:
-        if self._comercial.enabled:
+        motivo=str(args.get("reason") or "lead_request")
+        if self._comercial.decisiones_contextuales:
+            evidencia=args.get("evidencia")
+            if not isinstance(evidencia,str) or not self._comercial._origen_literal(evidencia):
+                return {"ok":False,"error":"transferencia_sin_evidencia"}
+            motivo="lead_request"
+        elif self._comercial.enabled:
             texto = normalize("NFKD", self._comercial.inbound_text or "").encode("ascii", "ignore").decode().lower()
             solicitud = r"\b(?:hablar|pasame|comunica\w*|transfier\w*|atiend\w*|quiero)\b[^.!?\n]{0,48}\b(?:persona|humano|asesor|operador|agente humano|representante|alguien del equipo)\b"
             if not re.search(solicitud, texto) or re.search(r"\b(?:no|sin|nunca)\b[^.!?\n]{0,45}\b(?:persona|humano|asesor|operador|representante)\b", texto):
                 return {"ok": False, "error": "transferencia_no_solicitada"}
-        self.handoff_reason = str(args.get("reason") or "lead_request")
+        self.handoff_reason = motivo
         return {
             "ok": True,
             "nota": (

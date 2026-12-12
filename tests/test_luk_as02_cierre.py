@@ -479,6 +479,8 @@ async def test_herramienta_consolidada_de_consulta_mantiene_facultades(respx_moc
         assert not {"comercial_consulta_interna","comercial_consultar_interna","comercial_consulta_seguimiento"} & set(herramientas)
         resultado=await runtime.execute("comercial_consulta",{"operacion":"retomar","proyecto":"Taller Norte"},"leer")
         assert resultado["data"]["consultaId"]=="consulta"
+        identificada=await runtime.execute("comercial_consulta",{"operacion":"retomar","consultaId":"consulta"},"leer_id")
+        assert identificada["data"]["consultaId"]=="consulta"
         rechazo=await runtime.execute("comercial_consulta",{"operacion":"retomar","proyecto":"Taller Norte","avisoResolucion":{}},"intento")
         assert not rechazo["ok"]
     finally:
@@ -490,6 +492,30 @@ def test_pedidos_del_negocio_no_se_confunden_con_una_contratacion_de_modonext():
     asesoramiento="Primero separaría las consultas de los pedidos confirmados. La idea sería que los pedidos queden registrados."
     assert runtime.respuesta_verificada(asesoramiento)==asesoramiento
     assert "todavía no quedó confirmada" in runtime.respuesta_verificada("Tu pedido está listo.")
+
+
+async def test_decision_contextual_usa_objeto_del_servidor_y_acredita_fragmento_literal(respx_mock):
+    crm=CrmClient("http://crm.test","synthetic-key")
+    try:
+        post=respx_mock.post("http://crm.test/api/bot/comercial").respond(
+            200,json={"decisionId":"decision","consultaId":"consulta","mensajePreguntaId":"salida",
+                      "resultadoNegocio":"seguimiento_registrado"})
+        mensaje="Hagámoslo así"
+        runtime=ComercialTools(crm,"hilo","despacho","otro",enabled=True,
+            fragmentos=(("entrada",mensaje),("otro","Una pregunta más")))
+        runtime.decisiones_contextuales=True
+        runtime.decisiones=[{"decisionId":"decision","consultaId":"consulta"}]
+        args={"operacion":"responder","decisionId":"decision","consultaId":"consulta",
+              "evidencia":mensaje,"decision":"confirmar"}
+        ajeno=await runtime.execute("comercial_decision",{**args,"consultaId":"distinta"},"ajeno")
+        assert ajeno["error"]=="decision_no_vigente"
+        hecho=await runtime.execute("comercial_decision",args,"confirmar")
+        assert hecho["ok"] and runtime.seguimiento_confirmado and len(post.calls)==1
+        body=json.loads(post.calls.last.request.content)
+        assert body["mensajeOrigenId"]=="entrada" and "consultaId" not in body
+        assert body["dispatchId"]=="despacho"
+    finally:
+        await crm.aclose()
 
 
 async def test_posponer_con_recibo_y_evidencia_del_fragmento_original(respx_mock):

@@ -15,6 +15,7 @@ import os
 from decimal import Decimal
 from datetime import timezone, tzinfo
 from app.cotizaciones import buscar_cotizaciones
+from app.formato import a_whatsapp
 from app.llm import registrar_llm
 
 _REF = {"cotizacionId": {"type": "string"}, "version": {"type": "integer", "minimum": 1}}
@@ -36,8 +37,8 @@ TOOL_SCHEMAS = [
            "properties":{"campo":{"type":"string","enum":_CAMPOS_ECP},"clase":{"type":"string","enum":_CLASES_ECP},
                          "valor":{"type":"string","maxLength":160,"description":"Solo necesario para datos que no son hechos literales."},"evidencia":{"type":"string","maxLength":160},
                          "proyecto":{"type":"string","maxLength":80}},"required":["campo","clase","evidencia"]}}},["datos"]),
-    _tool("comercial_consultar_interna","Consulta interna de solo lectura. Busca por título o por el asunto específico que el cliente pidió retomar. Aclara coincidencias múltiples. Si hay resolución puedes comunicar textoParaCliente. La resolución es informativa y no autoriza precio ni aviso proactivo.",
-          {"proyecto":{"type":"string","maxLength":120},"tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]}},["proyecto"]),
+    _tool("comercial_consultar_interna","Consulta interna de solo lectura. Usa su referencia si el contexto la acredita, o busca por título o asunto. Aclara coincidencias múltiples. Una resolución informativa no autoriza precio ni aviso proactivo.",
+          {"consultaId":{"type":"string"},"proyecto":{"type":"string","maxLength":120},"tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]}},[]),
     _tool("comercial_consulta_seguimiento","Registra la petición explícita de seguimiento por WhatsApp sobre una consulta administrativa existente. Usa el ID de comercial_consultar_interna. Si comercial_consulta_interna ya confirmó seguimientoSolicitado en este turno, el permiso ya quedó guardado. El recibo acredita el registro de la solicitud. No está programado el envío ni se autoriza una cotización.",
           {"consultaId":{"type":"string"}},["consultaId"]),
     _tool("comercial_catalogo", "Consulta productos, extras compatibles y condiciones. Indica IDs o una búsqueda por servicio para ver detalles; sin filtro devuelve un índice. Comunica las tarifas de catálogo separadas de la aprobación de una cotización o contratación.", {"ids":{"type":"array","items":{"type":"string"},"maxItems":8},"texto":{"type":"string","maxLength":120}}, []),
@@ -77,7 +78,16 @@ _CONSULTA = _tool(
      "consulta":{"type":"string","maxLength":600}},
     ["operacion"],
 )
-NAMES = frozenset(t["function"]["name"] for t in TOOL_SCHEMAS) | {"comercial_consulta"}
+_DECISION = _tool(
+    "comercial_decision",
+    "Ofrecer vincula una pregunta natural con una gestión concreta: permiso de aviso sobre una consulta, o posponer o retomar una propuesta identificada. Incluye la pregunta literalmente al final de tu respuesta. Responder interpreta la contestación en relación con esa pregunta acreditada. Si es ambigua, cambia de asunto o solo agradece, continúa o aclara. Revocar retira un aviso de la consulta correcta. Cita un fragmento literal del turno para responder o revocar. Estas decisiones no crean propuestas ni autorizan compras.",
+    {"operacion":{"type":"string","enum":["ofrecer","responder","revocar"]},
+     "consultaId":{"type":"string"},"decisionId":{"type":"string"},"pregunta":{"type":"string","maxLength":600},
+     "gestion":{"type":"string","enum":["aviso_resolucion","posponer_propuesta","retomar_propuesta"]},**_REF,
+     "decision":{"type":"string","enum":["confirmar","declinar"]},"evidencia":{"type":"string","maxLength":300}},
+    ["operacion"],
+)
+NAMES = frozenset(t["function"]["name"] for t in TOOL_SCHEMAS) | {"comercial_consulta","comercial_decision"}
 
 
 def presentacion_mxn(value: Any) -> Any:
@@ -142,6 +152,10 @@ class ComercialTools:
         self.evidencia_aviso_resolucion = False
         self.comparar_alternativas = False
         self.continuidad_propuestas = False
+        self.decisiones_contextuales = False
+        self.decisiones: list[dict[str, Any]] = []
+        self.decision_recibo: str | None = None
+        self.pregunta_decision: str | None = None
         self.continuidad_confirmada: dict[str, Any] | None = None
         self.proyecto_mencionado: str | None = None
         self.seguimiento_consultas = False
@@ -159,6 +173,12 @@ class ComercialTools:
             messages.append({"role":"system","content":"No se pudo comprobar el estado comercial. No afirmes operaciones ni crees una propuesta para resolver un error."})
             return None
         datos = result.get('data') or {}
+        if self.decisiones_contextuales:
+            messages.append({"role":"system","content":(
+                "Prepara con comercial_decision una pregunta que pida permiso de aviso o una decisión de posponer o retomar una propuesta. "
+                "Para interpretar respuestas a una pregunta ya formulada, usa únicamente las decisiones acreditadas siguientes. "
+                "No atribuyas una respuesta al proyecto por recencia, ni infieras permiso ante una decisión ambigua. "
+                + json.dumps(self.decisiones, ensure_ascii=False))})
         adjunto = re.match(r'^\[Adjunto supera el límite de (\d{1,2}) MiB\](?:\n|$)', self.inbound_text or "")
         if adjunto:
             return f'El archivo supera el límite de {adjunto[1]} MiB. Envíame una copia más ligera o comparte las páginas que quieres revisar.'
@@ -192,7 +212,7 @@ class ComercialTools:
         if (result.get('data') or {}).get('nuevoProyectoPendiente'):
             self.actual=None
             messages.append({'role':'system','content':'Vocero confirma un proyecto nuevo sin propuesta propia todavía. Las cotizaciones anteriores son historial de otros proyectos: no pidas su consentimiento ni las continúes por rutina. Responde las preguntas; solo prepara la nueva propuesta si el cliente la solicita.'})
-            if self.seguimiento_consultas and self.consultas:
+            if self.seguimiento_consultas and self.consultas and not self.decisiones:
                 messages.append({"role":"system","content":"Si pide seguimiento por WhatsApp, usa comercial_consulta para retomar y autorizar el aviso con evidencia. Confirma el registro según el recibo."})
         elif self.actual and self.actual.get('estado') in {'pendiente', 'aprobada'}:
             self.referencia_aviso = (self.actual['cotizacionId'], self.actual['version'])
@@ -356,6 +376,9 @@ class ComercialTools:
                                etiqueta, respuesta, flags=re.I)
             if etiqueta not in respuesta:
                 respuesta = f'{respuesta.rstrip()}\n\n{etiqueta}'
+        if respuesta and self.pregunta_decision and self.pregunta_decision in respuesta:
+            antes,despues=respuesta.rsplit(self.pregunta_decision,1)
+            return "\n\n".join(p for p in ((antes+despues).strip(),self.pregunta_decision) if p)
         return respuesta
 
     def _problema_operacion(self, text: str) -> str | None:
@@ -554,13 +577,13 @@ class ComercialTools:
         operaciones = ["evaluar"]
         if self.consultas:
             operaciones.append("retomar")
-            if self.seguimiento_consultas:
+            if self.seguimiento_consultas and not self.decisiones:
                 operaciones.append("autorizar_aviso")
         funcion = consulta["function"]
         parametros = funcion["parameters"]
         props = {**parametros["properties"],"operacion":{"type":"string","enum":operaciones}}
         consulta = {**consulta,"function":{**funcion,"parameters":{**parametros,"properties":props}}}
-        return [*disponibles,consulta]
+        return [*disponibles,consulta,*([_DECISION] if self.decisiones_contextuales and (self.consultas or self.cotizaciones) else [])]
 
     @staticmethod
     def _catalogo_con_alternativas(t: dict) -> dict:
@@ -671,9 +694,83 @@ class ComercialTools:
         return next((id for id,fragmento in reversed(self.fragmentos)
                      if texto in " ".join(unicodedata.normalize("NFC", fragmento).casefold().split())),None)
 
+    async def _ejecutar_decision(self, args: dict[str, Any], tool_call_id: str) -> dict[str, Any]:
+        if not self.decisiones_contextuales or not self.dispatch_id or not tool_call_id:
+            return {"ok":False,"error":"no_disponible"}
+        operacion=args.get("operacion")
+        if not isinstance(operacion,str) or operacion not in {"ofrecer","responder","revocar"}:
+            return {"ok":False,"error":"argumentos_invalidos"}
+        campos = {
+            "ofrecer":{"pregunta"},
+            "responder":{"decisionId","decision","evidencia"},
+            "revocar":{"consultaId","evidencia"},
+        }[operacion]
+        opcionales={"consultaId"} if operacion=="responder" else (
+            {"gestion","consultaId","cotizacionId","version"} if operacion=="ofrecer" else set())
+        if not campos<=args.keys() or set(args)-(campos|opcionales|{"operacion"}) or any(not isinstance(args[k],str) for k in campos):
+            return {"ok":False,"error":"argumentos_invalidos"}
+        datos={k:args[k] for k in campos}
+        if operacion=="ofrecer":
+            gestion=args.get("gestion","aviso_resolucion")
+            if gestion=="aviso_resolucion" and isinstance(args.get("consultaId"),str):
+                datos["consultaId"]=args["consultaId"]
+            elif gestion in {"posponer_propuesta","retomar_propuesta"} and isinstance(args.get("cotizacionId"),str) and type(args.get("version")) is int:
+                datos.update(cotizacionId=args["cotizacionId"],version=args["version"])
+            else:
+                return {"ok":False,"error":"decision_sin_objeto"}
+            datos["operacion"]=gestion
+            datos["pregunta"]=a_whatsapp(datos["pregunta"])
+        else:
+            origen=self._origen_literal(args["evidencia"])
+            if not origen:
+                return {"ok":False,"error":"decision_sin_evidencia"}
+            datos["mensajeOrigenId"]=origen
+        vigente=None
+        if operacion=="responder":
+            vigente=next((d for d in self.decisiones if d.get("decisionId")==args["decisionId"]),None)
+            if not vigente or ("consultaId" in args and args["consultaId"]!=vigente.get("consultaId")):
+                return {"ok":False,"error":"decision_no_vigente"}
+        accion = {"ofrecer":"decision_ofrecer","responder":"decision_responder","revocar":"decision_revocar_aviso"}[operacion]
+        body={"action":accion,"conversationId":self.conversation_id,"dispatchId":self.dispatch_id,
+              "requestKey":sha256((self.dispatch_id+":"+tool_call_id).encode()).hexdigest(),**datos}
+        try:
+            response=await self.crm._request("POST","/api/bot/comercial",json=body)
+            payload=response.json()
+        except Exception:
+            return {"ok":False,"error":"crm_error"}
+        if not 200<=response.status_code<300:
+            return {"ok":False,"error":(payload.get("error") or {}).get("code","decision_no_confirmada")}
+        resultados={"aviso_resolucion":"seguimiento_registrado","posponer_propuesta":"propuesta_pospuesta",
+                    "retomar_propuesta":"propuesta_retomada"}
+        confirmado=resultados.get((vigente or {}).get("operacion","aviso_resolucion"))
+        esperado={"ofrecer":"pregunta_preparada","revocar":"seguimiento_revocado",
+                  "responder":confirmado if args.get("decision")=="confirmar" else "decision_declina_gestion"}[operacion]
+        if payload.get("resultadoNegocio")!=esperado or (
+            operacion=="responder" and (payload.get("decisionId")!=args["decisionId"] or not payload.get("mensajePreguntaId"))
+        ) or (operacion=="revocar" and payload.get("consultaId")!=args["consultaId"]):
+            return {"ok":False,"error":"registro_no_confirmado"}
+        if esperado=="seguimiento_registrado":
+            if not vigente or payload.get("consultaId")!=vigente.get("consultaId"):
+                return {"ok":False,"error":"registro_no_confirmado"}
+            self.seguimiento_confirmado=True
+            self.decision_recibo="Quedó guardado tu permiso para avisarte por aquí cuando haya respuesta."
+        elif esperado=="seguimiento_revocado":
+            self.decision_recibo="De acuerdo, cancelé el permiso para ese aviso."
+        elif esperado=="pregunta_preparada":
+            if not payload.get("decisionId"):
+                return {"ok":False,"error":"registro_no_confirmado"}
+            self.pregunta_decision=args["pregunta"].strip()
+        elif esperado in {"propuesta_pospuesta","propuesta_retomada"}:
+            if not vigente or payload.get("cotizacionId")!=vigente.get("cotizacionId") or payload.get("version")!=vigente.get("version"):
+                return {"ok":False,"error":"registro_no_confirmado"}
+            self.continuidad_confirmada=payload
+        return {"ok":True,"data":payload}
+
     async def execute(self, name: str, args: dict[str, Any], tool_call_id: str, *, origen_id: str | None = None) -> dict[str, Any]:
         if not self.enabled or name not in NAMES:
             return {"ok": False, "error": "no_disponible"}
+        if name == "comercial_decision":
+            return await self._ejecutar_decision(args,tool_call_id)
         if name == "comercial_consulta":
             operacion = args.get("operacion")
             destino = _ACCIONES_CONSULTA.get(operacion) if isinstance(operacion,str) else None
@@ -728,22 +825,28 @@ class ComercialTools:
         ):
             return {"ok":False,"error":"consulta_no_encontrada"}
         if name == "comercial_consultar_interna":
-            if not isinstance(args["proyecto"],str):
+            referencia,proyecto=args.get("consultaId"),args.get("proyecto")
+            if (referencia is not None and not isinstance(referencia,str)) or (
+                referencia is None and not isinstance(proyecto,str)
+            ):
                 return {"ok":False,"error":"argumentos_invalidos"}
             def palabras(texto: str) -> set[str]:
                 normal = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode().lower()
                 return {"integracion" if p.startswith("integra") else p for p in re.findall(r"\b[a-z0-9]+\b", normal)}
 
-            dato = palabras(args["proyecto"])
-            if not dato:
-                return {"ok":False,"error":"argumentos_invalidos"}
             candidatas = [c for c in self.consultas if not args.get("tipo") or args["tipo"]==c.get("tipo")]
-            resultados = [c for c in candidatas if dato <= palabras(str(c.get("proyecto","")))]
-            if not resultados:
-                tema = {p for p in dato if len(p)>=4} - {"para","sobre","este","esta","consulta","proyecto"}
-                resultados = [c for c in candidatas if len(tema & set(c.get("objeto") or [])) >= 2]
+            if referencia is not None:
+                resultados=[c for c in candidatas if c.get("id")==referencia]
+            else:
+                dato = palabras(proyecto)
+                if not dato:
+                    return {"ok":False,"error":"argumentos_invalidos"}
+                resultados = [c for c in candidatas if dato <= palabras(str(c.get("proyecto","")))]
                 if not resultados:
-                    resultados = [c for c in candidatas if len(tema & palabras(str(c.get("proyecto","")))) >= 2]
+                    tema = {p for p in dato if len(p)>=4} - {"para","sobre","este","esta","consulta","proyecto"}
+                    resultados = [c for c in candidatas if len(tema & set(c.get("objeto") or [])) >= 2]
+                    if not resultados:
+                        resultados = [c for c in candidatas if len(tema & palabras(str(c.get("proyecto","")))) >= 2]
             if len(resultados) != 1:
                 opciones = [{"proyecto":c.get("proyecto"),"tipo":c.get("tipo"),"estado":c.get("estado")} for c in resultados[:5]]
                 return {"ok":False,"error":"seleccionar_consulta" if opciones else "consulta_no_encontrada","opciones":opciones}
@@ -1078,6 +1181,8 @@ class ComercialTools:
                     self.evidencia_aviso_resolucion = payload.get("evidenciaAvisoResolucion") is True
                     self.comparar_alternativas = payload.get("compararAlternativas") is True
                     self.continuidad_propuestas = payload.get("continuidadPropuestas") is True
+                    self.decisiones_contextuales = payload.get("decisionesContextuales") is True
+                    self.decisiones = payload.get("decisiones") or []
                     self.modalidades_comerciales = payload.get("modalidadesComerciales") is True
                 self.clip_disponible = payload.get('clipDisponible') is True
                 self.cobros_generales = payload.get('cobrosGenerales') is True
@@ -1212,6 +1317,8 @@ class ComercialTools:
 
     def respaldo_cuota(self) -> str | None:
         consulta = self.respaldo_consulta()
+        if self.decision_recibo:
+            return " ".join(p for p in (consulta,self.decision_recibo) if p)
         if continuidad := self.continuidad_confirmada:
             mensaje = ("Dejamos tu propuesta en pausa y conservamos su historial." if continuidad["estado"] == "pospuesta"
                        else "Retomamos tu propuesta. Vamos a revisar sus condiciones antes de continuar.")

@@ -10,6 +10,8 @@ de Meta ni lo reenvía.
 
 ## Stack
 
+La IA interpreta el lenguaje. Nea conserva el contexto y presenta decisiones con evidencia del mensaje original. Vocero valida permisos, referencias, vigencia, estados y resultados. Las pruebas con lenguaje reservado comprueban operaciones persistidas y respuestas. No añadir listas de afirmaciones para sustituir la comprensión.
+
 Python 3.11 · FastAPI + uvicorn (:8000, `/health`) · asyncpg + migraciones SQL
 idempotentes al arranque · httpx (CRM y OpenAI) · pytest + respx · Docker
 (python:3.11-slim).

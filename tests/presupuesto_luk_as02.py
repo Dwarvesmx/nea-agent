@@ -64,6 +64,7 @@ class LimiteOpenRouter:
         self.modelo = modelo
         self.limites = limites
         self.imagen_prueba = None
+        self.bloqueos = []
         self.control = httpx.AsyncClient(base_url=BASE,headers={"Authorization":f"Bearer {api_key}"},timeout=12)
         self.medidor = Medidor(archivo)
 
@@ -151,7 +152,14 @@ class LimiteOpenRouter:
                 raise PresupuestoLaboratorio("La petición puede alcanzar otro tramo de precio")
         techo = self.tarifa_entrada * entrada + self.tarifa_salida * cuerpo["max_tokens"]
         request.extensions["luk_as02_techo"] = techo
-        request.extensions["luk_as02_reserva"] = self.medidor.reservar(techo, await self.saldo())
+        disponible = await self.saldo()
+        try:
+            request.extensions["luk_as02_reserva"] = self.medidor.reservar(techo, disponible)
+        except PresupuestoLaboratorio:
+            diagnostico={"reservaUSD":str(techo),"saldoClaveUSD":str(disponible)}
+            if diagnostico not in self.bloqueos:
+                self.bloqueos.append(diagnostico)
+            raise
 
     async def despues(self, response: httpx.Response) -> None:
         if response.is_success:

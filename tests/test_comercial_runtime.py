@@ -146,6 +146,19 @@ def test_consulta_administrativa_no_es_solicitud_de_atencion_humana():
     assert runtime._handoff({"reason": "lead_request"})["ok"]
 
 
+def test_atencion_humana_contextual_valida_evidencia_sin_reclasificarla():
+    texto="Conéctame con quien se haga cargo, prefiero explicárselo directamente."
+    runtime=ToolRuntime(SimpleNamespace(crm=None),Conversation(1,"fixture"),"hilo",
+        tz=ZoneInfo("UTC"),dispatch_id="d",comercial_inbound_id="m",comercial_enabled=True,
+        comercial_inbound_text=texto,comercial_fragmentos=(("m",texto),))
+    assert runtime._handoff({"reason":"lead_request","evidencia":texto})["error"]=="transferencia_no_solicitada"
+    runtime._comercial.decisiones_contextuales=True
+    assert runtime._handoff({"reason":"error","evidencia":"Frase inventada"})["error"]=="transferencia_sin_evidencia"
+    assert runtime.handoff_reason is None
+    assert runtime._handoff({"reason":"cliente","evidencia":texto})["ok"]
+    assert runtime.handoff_reason=="lead_request"
+
+
 def test_intencion_confirmada_y_extra_pendiente_no_bloquean_propuesta():
     prompt=build_system_prompt(profile=BusinessProfile(),context=None,
         conv=Conversation(1,'cafeteria'),agenda=False,comercial=True)
