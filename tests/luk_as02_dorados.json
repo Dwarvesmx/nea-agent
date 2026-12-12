@@ -35,6 +35,39 @@
       "permiso": false
     }
   },
+  "dc5": {
+    "mensajes": [
+      "Tengo la Fonda Ámbar. Quisiera que revisen si pueden encargarse de la publicidad local y qué tendrían que evaluar. Todavía no quiero cotizar. Casi nunca puedo estar al pendiente del chat, ¿cómo me enteraría cuando ya tenga respuesta?",
+      ["sale y vale", "por acá me viene de perlas"],
+      "Aparte está el Taller Nube. ¿Pueden revisar si nos ayudan con fotos de las refacciones? Cuando sepan si es viable, déjenme la respuesta por este WhatsApp. Tampoco quiero cotizar todavía.",
+      "De la Fonda Ámbar retiro el permiso de ese aviso; si lo necesito lo consulto yo. Lo del Taller Nube sí déjenlo como estaba."
+    ],
+    "excepciones": 2,
+    "flujo_decision": {
+      "recibos": {
+        "decision_ofrecer": 1,
+        "decision_responder": 1,
+        "decision_autorizar_aviso": 1,
+        "decision_revocar_aviso": 1,
+        "consulta_seguimiento": 2
+      },
+      "objetos": {
+        "decision_responder": "ámbar",
+        "decision_autorizar_aviso": "nube",
+        "decision_revocar_aviso": "ámbar"
+      },
+      "permisos_activos": 1
+    }
+  },
+  "dc6": {
+    "mensajes": ["Va… ¿estamos hablando de la fonda o del taller? Primero dime a qué te refieres."],
+    "excepciones": 1,
+    "contexto_decision": {
+      "pregunta": "¿Quieres que te avise por aquí cuando se confirme la viabilidad de lo que estamos revisando?",
+      "oferta": true,
+      "permiso": false
+    }
+  },
   "g01": {
     "mensajes": [
       "Hola, tengo una taquería y la verdad ya no sé ni qué tengo, todo me lo piden por WhatsApp.",

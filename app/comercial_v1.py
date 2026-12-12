@@ -80,8 +80,8 @@ _CONSULTA = _tool(
 )
 _DECISION = _tool(
     "comercial_decision",
-    "Ofrecer vincula una pregunta natural con una gestión concreta: permiso de aviso sobre una consulta, o posponer o retomar una propuesta identificada. Incluye la pregunta literalmente al final de tu respuesta. Responder interpreta la contestación en relación con esa pregunta acreditada. Si es ambigua, cambia de asunto o solo agradece, continúa o aclara. Revocar retira un aviso de la consulta correcta. Cita un fragmento literal del turno para responder o revocar. Estas decisiones no crean propuestas ni autorizan compras.",
-    {"operacion":{"type":"string","enum":["ofrecer","responder","revocar"]},
+    "Ofrecer vincula una pregunta natural con un aviso, una posposición o una reanudación. Incluye la pregunta literalmente al final. Responder interpreta la respuesta a esa pregunta acreditada. Autorizar registra una petición espontánea que identifica el aviso por WhatsApp y su alcance. Usa la consulta existente o registra primero la evaluación independiente si fue solicitada. Revocar retira el aviso de la consulta correcta. Cita un fragmento literal del turno para responder, autorizar o revocar. Ante duda, aclara. Estas decisiones no crean propuestas ni autorizan compras.",
+    {"operacion":{"type":"string","enum":["ofrecer","responder","autorizar","revocar"]},
      "consultaId":{"type":"string"},"decisionId":{"type":"string"},"pregunta":{"type":"string","maxLength":600},
      "gestion":{"type":"string","enum":["aviso_resolucion","posponer_propuesta","retomar_propuesta"]},**_REF,
      "decision":{"type":"string","enum":["confirmar","declinar"]},"evidencia":{"type":"string","maxLength":300}},
@@ -573,11 +573,11 @@ class ComercialTools:
         if self.comparar_alternativas:
             disponibles = [self._catalogo_con_alternativas(t) if t["function"]["name"] == "comercial_catalogo" else t
                            for t in disponibles]
-        consulta = self._con_evidencia_aviso(_CONSULTA) if self.evidencia_aviso_resolucion else _CONSULTA
+        consulta = self._con_evidencia_aviso(_CONSULTA) if self.evidencia_aviso_resolucion and not self.decisiones_contextuales else _CONSULTA
         operaciones = ["evaluar"]
         if self.consultas:
             operaciones.append("retomar")
-            if self.seguimiento_consultas and not self.decisiones:
+            if self.seguimiento_consultas and not self.decisiones_contextuales:
                 operaciones.append("autorizar_aviso")
         funcion = consulta["function"]
         parametros = funcion["parameters"]
@@ -698,20 +698,23 @@ class ComercialTools:
         if not self.decisiones_contextuales or not self.dispatch_id or not tool_call_id:
             return {"ok":False,"error":"no_disponible"}
         operacion=args.get("operacion")
-        if not isinstance(operacion,str) or operacion not in {"ofrecer","responder","revocar"}:
+        if not isinstance(operacion,str) or operacion not in {"ofrecer","responder","autorizar","revocar"}:
             return {"ok":False,"error":"argumentos_invalidos"}
         campos = {
             "ofrecer":{"pregunta"},
             "responder":{"decisionId","decision","evidencia"},
+            "autorizar":{"consultaId","evidencia"},
             "revocar":{"consultaId","evidencia"},
         }[operacion]
-        opcionales={"consultaId"} if operacion=="responder" else (
-            {"gestion","consultaId","cotizacionId","version"} if operacion=="ofrecer" else set())
+        opcionales={"consultaId","gestion"} if operacion=="responder" else (
+            {"gestion","consultaId","cotizacionId","version"} if operacion=="ofrecer" else {"gestion"})
         if not campos<=args.keys() or set(args)-(campos|opcionales|{"operacion"}) or any(not isinstance(args[k],str) for k in campos):
             return {"ok":False,"error":"argumentos_invalidos"}
         datos={k:args[k] for k in campos}
         if operacion=="ofrecer":
             gestion=args.get("gestion","aviso_resolucion")
+            if not isinstance(gestion,str):
+                return {"ok":False,"error":"argumentos_invalidos"}
             if gestion=="aviso_resolucion" and isinstance(args.get("consultaId"),str):
                 datos["consultaId"]=args["consultaId"]
             elif gestion in {"posponer_propuesta","retomar_propuesta"} and isinstance(args.get("cotizacionId"),str) and type(args.get("version")) is int:
@@ -721,16 +724,21 @@ class ComercialTools:
             datos["operacion"]=gestion
             datos["pregunta"]=a_whatsapp(datos["pregunta"])
         else:
-            origen=self._origen_literal(args["evidencia"])
+            origen=self._origen_evidencia_decision(args["evidencia"])
             if not origen:
                 return {"ok":False,"error":"decision_sin_evidencia"}
             datos["mensajeOrigenId"]=origen
         vigente=None
         if operacion=="responder":
             vigente=next((d for d in self.decisiones if d.get("decisionId")==args["decisionId"]),None)
-            if not vigente or ("consultaId" in args and args["consultaId"]!=vigente.get("consultaId")):
+            if not vigente or ("consultaId" in args and args["consultaId"]!=vigente.get("consultaId")) or (
+                "gestion" in args and args["gestion"]!=vigente.get("operacion")
+            ):
                 return {"ok":False,"error":"decision_no_vigente"}
-        accion = {"ofrecer":"decision_ofrecer","responder":"decision_responder","revocar":"decision_revocar_aviso"}[operacion]
+        if operacion in {"autorizar","revocar"} and args.get("gestion","aviso_resolucion")!="aviso_resolucion":
+            return {"ok":False,"error":"decision_no_vigente"}
+        accion = {"ofrecer":"decision_ofrecer","responder":"decision_responder","autorizar":"decision_autorizar_aviso",
+                  "revocar":"decision_revocar_aviso"}[operacion]
         body={"action":accion,"conversationId":self.conversation_id,"dispatchId":self.dispatch_id,
               "requestKey":sha256((self.dispatch_id+":"+tool_call_id).encode()).hexdigest(),**datos}
         try:
@@ -743,14 +751,15 @@ class ComercialTools:
         resultados={"aviso_resolucion":"seguimiento_registrado","posponer_propuesta":"propuesta_pospuesta",
                     "retomar_propuesta":"propuesta_retomada"}
         confirmado=resultados.get((vigente or {}).get("operacion","aviso_resolucion"))
-        esperado={"ofrecer":"pregunta_preparada","revocar":"seguimiento_revocado",
+        esperado={"ofrecer":"pregunta_preparada","revocar":"seguimiento_revocado","autorizar":"seguimiento_registrado",
                   "responder":confirmado if args.get("decision")=="confirmar" else "decision_declina_gestion"}[operacion]
         if payload.get("resultadoNegocio")!=esperado or (
             operacion=="responder" and (payload.get("decisionId")!=args["decisionId"] or not payload.get("mensajePreguntaId"))
         ) or (operacion=="revocar" and payload.get("consultaId")!=args["consultaId"]):
             return {"ok":False,"error":"registro_no_confirmado"}
         if esperado=="seguimiento_registrado":
-            if not vigente or payload.get("consultaId")!=vigente.get("consultaId"):
+            objetivo=vigente.get("consultaId") if vigente else args.get("consultaId")
+            if payload.get("consultaId")!=objetivo:
                 return {"ok":False,"error":"registro_no_confirmado"}
             self.seguimiento_confirmado=True
             self.decision_recibo="Quedó guardado tu permiso para avisarte por aquí cuando haya respuesta."
@@ -765,6 +774,19 @@ class ComercialTools:
                 return {"ok":False,"error":"registro_no_confirmado"}
             self.continuidad_confirmada=payload
         return {"ok":True,"data":payload}
+
+    def _origen_evidencia_decision(self, evidencia: str) -> str | None:
+        if origen:=self._origen_literal(evidencia):
+            return origen
+        objetivo=" ".join(unicodedata.normalize("NFC",evidencia).casefold().split())
+        if not objetivo:
+            return None
+        partes=[]
+        for id,fragmento in self.fragmentos:
+            partes.append(" ".join(unicodedata.normalize("NFC",fragmento).casefold().split()))
+            if objetivo in " ".join(partes):
+                return id
+        return None
 
     async def execute(self, name: str, args: dict[str, Any], tool_call_id: str, *, origen_id: str | None = None) -> dict[str, Any]:
         if not self.enabled or name not in NAMES:
@@ -991,6 +1013,9 @@ class ComercialTools:
                     body.update(args, mensajeOrigenId=origen or self.inbound_message_id)
                     if not self.evidencia_aviso_resolucion:
                         body.pop("avisoResolucion", None)
+                    if action=="consulta_interna" and self.decisiones_contextuales:
+                        body.pop("avisoResolucion",None)
+                        body["alcanceContextual"]=True
                 elif action == "memoria":
                     datos = {}
                     ambiguos = set()

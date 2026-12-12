@@ -12,7 +12,7 @@ MODELO = "z-ai/glm-5.3-flash"
 MAX_SALIDA = 8192
 MAX_SALIDA_COMPLEJA = 16384
 ESCALA = 1_000_000_000
-TOPE_USD = Decimal("3")
+TOPE_USD = Decimal("3.50")
 RUTAS_TEXTO_ACOTADO = {
     ("openai/gpt-6.2-sol", "openai"),
     ("openai/gpt-6-luna", "openai"),

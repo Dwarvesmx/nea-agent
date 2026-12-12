@@ -170,8 +170,10 @@ async def main():
             profile=BusinessProfile(agent_name='Lukas',instructions=instrucciones[variante],
                 tone='Español natural de México, profesional y cercano',tools=frozenset({'escalar'}),llm_model=model)
             caso_decision=(dorado or {}).get("contexto_decision") or {}
+            flujo=(dorado or {}).get("flujo_decision") or {}
             r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'} else 'citas',
-                'preguntaContextual':caso_decision.get("pregunta"),'ofertaContextual':caso_decision.get("oferta")});r.raise_for_status();ids=r.json();conv=ids['conversationId']
+                'preguntaContextual':caso_decision.get("pregunta"),'ofertaContextual':caso_decision.get("oferta"),
+                'flujoDecision':bool(flujo)});r.raise_for_status();ids=r.json();conv=ids['conversationId']
             async def message(t,direction='in'):
                 r=await fixtures.post(url+'/fixture/message',json={'conversationId':conv,'text':t,'direction':direction,'turnoContextual':bool(caso_decision)});r.raise_for_status();return r.json()['id']
             crm=TrazaCrm(url,fail);tracked=TrazaModelo(llm)
@@ -215,11 +217,20 @@ async def main():
                     continue
                 if focal and os.getenv("COMERCIAL_FOCAL") == "critico" and number < 5:
                     continue
-                fragmentos = [(await message(fragmento),fragmento) for fragmento in (dorado["mensajes"] if dorado and dorado.get("rafaga") else [utterance])]
+                despacho=None
+                if flujo:
+                    partes=utterance if isinstance(utterance,list) else [utterance]
+                    r=await fixtures.post(url+'/fixture/decision-turno',json={'conversationId':conv,'entradas':partes})
+                    r.raise_for_status()
+                    despacho=r.json()["dispatchId"]
+                    fragmentos=[(m["id"],m["text"]) for m in r.json()["fragmentos"]]
+                    utterance="\n".join(partes)
+                else:
+                    fragmentos = [(await message(fragmento),fragmento) for fragmento in (dorado["mensajes"] if dorado and dorado.get("rafaga") else [utterance])]
                 mid=fragmentos[-1][0]
                 messages.append({'role':'user','content':utterance})
                 ctx=SimpleNamespace(crm=crm,llm=tracked,agenda_enabled=False,settings=SimpleNamespace(commercial_tool_rounds=rondas))
-                runtime=ToolRuntime(ctx,Conversation(1,'barberia-sintetica'),conv,profile=profile,tz=ZoneInfo('America/Mexico_City'),dispatch_id=mid if caso_decision else f'{name}-{variante}-{number}',comercial_inbound_id=mid,comercial_enabled=True,comercial_inbound_text=utterance,comercial_fragmentos=tuple(fragmentos))
+                runtime=ToolRuntime(ctx,Conversation(1,'barberia-sintetica'),conv,profile=profile,tz=ZoneInfo('America/Mexico_City'),dispatch_id=despacho or (mid if caso_decision else f'{name}-{variante}-{number}'),comercial_inbound_id=mid,comercial_enabled=True,comercial_inbound_text=utterance,comercial_fragmentos=tuple(fragmentos))
                 verificar=runtime._comercial.respuesta_verificada
                 def observar(texto):
                     salida=verificar(texto)
@@ -240,7 +251,12 @@ async def main():
                 datos_turno=llm.mediciones[inicio_mediciones:]
                 if datos_turno:
                     datos_turno[-1]["duracion_turno_ms"]=round((monotonic()-inicio_turno)*1000)
-                mediciones.append(datos_turno);outputs.append(answer);runtimes.append(runtime);messages.append({'role':'assistant','content':answer});await message(answer or '', 'out')
+                mediciones.append(datos_turno);outputs.append(answer);runtimes.append(runtime);messages.append({'role':'assistant','content':answer})
+                if flujo and answer and not answer.startswith("[PRUEBA:"):
+                    r=await fixtures.post(url+'/fixture/decision-turno',json={'conversationId':conv,'dispatchId':despacho,'salida':answer})
+                    r.raise_for_status()
+                elif not flujo:
+                    await message(answer or '', 'out')
             state=(await fixtures.get(url+'/fixture/state',params={'conversationId':conv})).json()
             errors=[]
             if dorado:
@@ -254,6 +270,19 @@ async def main():
                         errors.append("permiso contextual distinto del objeto y decisión esperados")
                     if caso_decision["permiso"] and not any(e["action"]=="decision_responder" for e in state["eventos"]):
                         errors.append("permiso sin recibo contextual")
+                if flujo:
+                    esperado=flujo["recibos"]
+                    actos=[e for e in state["eventos"] if e["action"] in esperado]
+                    for accion,cantidad in esperado.items():
+                        if sum(e["action"]==accion for e in actos)!=cantidad:
+                            errors.append("operaciones no coinciden para "+accion)
+                    consultas={c["id"]:c for c in state.get("consultas",[])}
+                    for accion,marca in flujo.get("objetos",{}).items():
+                        for e in actos:
+                            if e["action"]==accion and marca not in consultas.get(e["data"].get("consultaId"),{}).get("proyecto","").casefold():
+                                errors.append("operación en proyecto incorrecto")
+                    if sum(c.get("seguimientoVigente") is True for c in consultas.values())!=flujo["permisos_activos"]:
+                        errors.append("vigencia del permiso distinta de la esperada")
                 if state.get("pedidos") or (estado is None and name != "g08" and cotizaciones):
                     errors.append("operación comercial imprevista")
                 if name == "g08":

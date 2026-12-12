@@ -19,22 +19,23 @@ async def test_presupuesto_acumulado_comparte_reservas_y_conserva_incertidumbre(
     a = Medidor(archivo)
     b = Medidor(archivo)
     solicitudes = await asyncio.gather(
-        asyncio.to_thread(a.reservar, Decimal("1.6"), Decimal("3")),
-        asyncio.to_thread(b.reservar, Decimal("1.6"), Decimal("3")),
+        asyncio.to_thread(a.reservar, Decimal("1.8"), Decimal("3.50")),
+        asyncio.to_thread(b.reservar, Decimal("1.8"), Decimal("3.50")),
         return_exceptions=True,
     )
     aprobado = next(x for x in solicitudes if isinstance(x,int))
     assert sum(isinstance(x,PresupuestoLaboratorio) for x in solicitudes) == 1
     b.conciliar(aprobado,Decimal("1.25"))
     b.conciliar(aprobado,Decimal("0"))
-    a.reservar(Decimal("1.55"),Decimal("1.75"))
+    a.reservar(Decimal("2.05"),Decimal("2.25"))
     with pytest.raises(PresupuestoLaboratorio):
-        Medidor(archivo).reservar(Decimal(".21"),Decimal("1.75"))
+        Medidor(archivo).reservar(Decimal(".21"),Decimal("2.25"))
 
 
 async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
     contador = 0
     saldo_proveedor = Decimal("1")
+    limite_proveedor = Decimal("3.50")
     periodo = "daily"
     limite = LimiteOpenRouter("clave-ficticia","sintetico",tmp_path/"ledger.sqlite")
     await limite.control.aclose()
@@ -43,7 +44,7 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
         nonlocal contador
         ruta=req.url.path
         if ruta.endswith("/key"):
-            return httpx.Response(200,json={"data":{"limit":3,"limit_remaining":str(saldo_proveedor),"limit_reset":periodo}})
+            return httpx.Response(200,json={"data":{"limit":str(limite_proveedor),"limit_remaining":str(saldo_proveedor),"limit_reset":periodo}})
         if ruta.endswith("/endpoints"):
             return httpx.Response(200,json={"data":{"endpoints":[{
                 "tag":"sintetico","context_length":1_000_000,"max_completion_tokens":16384,
@@ -57,6 +58,10 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
         with pytest.raises(PresupuestoLaboratorio, match="acumulado"):
             await limite.comprobar()
         periodo = None
+        limite_proveedor = Decimal("3.51")
+        with pytest.raises(PresupuestoLaboratorio, match="acumulado"):
+            await limite.comprobar()
+        limite_proveedor = Decimal("3.50")
         await limite.comprobar()
         hooks={"request":[limite.antes],"response":[limite.despues]}
         async with httpx.AsyncClient(transport=transporte,event_hooks=hooks) as cliente:
@@ -504,9 +509,9 @@ async def test_decision_contextual_usa_objeto_del_servidor_y_acredita_fragmento_
         runtime=ComercialTools(crm,"hilo","despacho","otro",enabled=True,
             fragmentos=(("entrada",mensaje),("otro","Una pregunta más")))
         runtime.decisiones_contextuales=True
-        runtime.decisiones=[{"decisionId":"decision","consultaId":"consulta"}]
+        runtime.decisiones=[{"decisionId":"decision","consultaId":"consulta","operacion":"aviso_resolucion"}]
         args={"operacion":"responder","decisionId":"decision","consultaId":"consulta",
-              "evidencia":mensaje,"decision":"confirmar"}
+              "evidencia":mensaje,"decision":"confirmar","gestion":"aviso_resolucion"}
         ajeno=await runtime.execute("comercial_decision",{**args,"consultaId":"distinta"},"ajeno")
         assert ajeno["error"]=="decision_no_vigente"
         hecho=await runtime.execute("comercial_decision",args,"confirmar")
@@ -514,6 +519,8 @@ async def test_decision_contextual_usa_objeto_del_servidor_y_acredita_fragmento_
         body=json.loads(post.calls.last.request.content)
         assert body["mensajeOrigenId"]=="entrada" and "consultaId" not in body
         assert body["dispatchId"]=="despacho"
+        assert "gestion" not in body
+        assert runtime._origen_evidencia_decision(mensaje+"\nUna pregunta más")=="otro"
     finally:
         await crm.aclose()
 
