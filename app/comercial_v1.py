@@ -464,12 +464,20 @@ class ComercialTools:
             return 'La propuesta todavía no quedó registrada.'
         return None
 
-    def _importes_sin_fuente(self, text: str, *, exigir_fuente: bool = False):
-        if not self.importes_confirmados and not exigir_fuente:
-            return []
+    def _presupuestos_acreditados(self) -> set[int]:
         presupuestos=set(self.presupuestos_cliente)
         for dato in re.finditer(r"\b(?:presupuesto(?: de)?|puedo invertir|puedo gastar|tengo)\s*(?:de\s+)?\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",self.inbound_text or "",re.I):
             presupuestos.add(int(Decimal(dato[1].replace(",",""))*100))
+        return presupuestos
+
+    @staticmethod
+    def _centavos(importe: str) -> int:
+        return int(Decimal(importe.replace('$','').replace(',','').strip())*100)
+
+    def _importes_sin_fuente(self, text: str, *, exigir_fuente: bool = False):
+        if not self.importes_confirmados and not exigir_fuente:
+            return []
+        presupuestos=self._presupuestos_acreditados()
 
         def es_presupuesto(m, cantidad):
             if cantidad not in presupuestos:
@@ -484,7 +492,7 @@ class ComercialTools:
             return bool(referencia_cliente and not es_precio)
 
         return [m for m in re.finditer(r'-?\$\s*-?[0-9][0-9,]*(?:\.[0-9]{1,2})?',text)
-                if (cantidad:=int(Decimal(m.group(0).replace('$','').replace(',','').strip())*100)) not in self.importes_confirmados
+                if (cantidad:=self._centavos(m.group(0))) not in self.importes_confirmados
                 and not es_presupuesto(m,cantidad)]
 
     def importes_no_confirmados(self, text: str, *, exigir_fuente: bool = False) -> list[str]:
@@ -508,7 +516,17 @@ class ComercialTools:
         if self._atribuye_enlace_clip_a_tramite(text):
             problemas.append('Vocero no confirma un trámite administrativo para el enlace de Clip. Indica que el envío no está confirmado y evita prometer un envío futuro.')
         incorrectos=self.importes_no_confirmados(text or '')
-        if incorrectos:problemas.append('Estos importes no aparecen en los datos autorizados: '+', '.join(incorrectos)+'. Comunica exactamente importesMXN del producto o snapshot consultado; no redondees ni inventes precios.')
+        if incorrectos:
+            presupuestos=self._presupuestos_acreditados()
+            del_cliente=[i for i in dict.fromkeys(incorrectos) if self._centavos(i) in presupuestos]
+            sin_fuente=[i for i in dict.fromkeys(incorrectos) if self._centavos(i) not in presupuestos]
+            if del_cliente:
+                montos=', '.join('tu presupuesto de '+i+' MXN' for i in del_cliente)
+                problemas.append('Conserva el límite de inversión del cliente cuando cambie el alcance. En la mención que se está corrigiendo, '
+                    'identifica la fuente antes del monto: '+montos+'. El presupuesto no acredita una tarifa, mensualidad ni anticipo.')
+            if sin_fuente:
+                problemas.append('Estos importes no aparecen en los datos autorizados: '+', '.join(sin_fuente)+
+                    '. Comunica exactamente importesMXN del producto o snapshot consultado; no redondees ni inventes precios.')
         if (self.cotizacion_consultada or self.preparacion_confirmada) and self.actual and self.actual.get('estado') in {'aprobada','aceptada'} and re.search(r'(?:precio|importe).{0,50}(?:orientativ|no es final|pendiente de aproba)',text or '',re.I):
             problemas.append('Esta versión ya está aprobada: su total y alcance son autorizados para ella. No vuelvas a tratar su total como pendiente por la etiqueta orientativa del producto del catálogo. La aceptación del cliente sigue siendo un paso separado.')
         if re.search(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:ID|referencia)\s*[`:#]*\s*[0-9a-f]{8}\b|comercial_[a-z_]+|evidencia_aceptacion_invalida|consentimiento_no_acreditado|\{\s*"',text or '',re.I):

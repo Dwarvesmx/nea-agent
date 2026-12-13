@@ -196,7 +196,7 @@ async def main():
             limites["organizacion"]["tokens"] = 100_000_000
             politica = Politica(4, limites, {})
             cuenta = Consumo(pool,"laboratorio-luk-as02",conv,conv,politica) if pool else None
-            outputs=[];runtimes=[];mediciones=[];verificaciones=[]
+            outputs=[];runtimes=[];mediciones=[];verificaciones=[];reparaciones=[]
             objetivo = None
             if solo_seguimiento:
                 anterior=json.loads((EVIDENCE/"modelo-real-anthropic-claude-haiku-5.5-anthropic-taller-resultados.json").read_text(encoding="utf-8"))[0]
@@ -246,6 +246,14 @@ async def main():
                     verificaciones.append({"turno":number+1,"original":texto,"verificada":salida})
                     return salida
                 runtime._comercial.respuesta_verificada=observar
+                observar_problemas=runtime._comercial.observaciones
+                def observar_reparacion(texto):
+                    motivos=observar_problemas(texto)
+                    if motivos:
+                        reparaciones.append({"turno":number+1,"borrador":texto,"motivos":motivos,
+                                             "presupuestos_centavos":sorted(runtime._comercial.presupuestos_cliente)})
+                    return motivos
+                runtime._comercial.observaciones=observar_reparacion
                 inicio_mediciones=len(llm.mediciones)
                 inicio_turno=monotonic()
                 contexto=consumo_actual.set(cuenta)
@@ -414,6 +422,7 @@ async def main():
             result={'caso':name,'variante':variante,'model':model,'configuracion':f'perfil canónico local; salida limitada a {llm.max_prueba} tokens' ,'messages':messages,'answers':outputs,'uso_por_turno':mediciones,'reservas_reales':reservas,'choices':tracked.choices,'trace':crm.trace,'state':state,'errors':errors,
                 'bloqueos_monetarios':limite.bloqueos if limite else []};results.append(result)
             result["verificaciones"]=verificaciones
+            result["reparaciones"]=reparaciones
             print(json.dumps({'caso':name,'resultado':'OK' if not errors else 'FALLO','errors':errors,'tools':[c['name'] for c in tracked.choices]},ensure_ascii=False),flush=True)
             sufijo = f"-{proveedor.replace('/','-')}-{os.environ['COMERCIAL_FOCAL']}" if focal else ""
             if esfuerzo:

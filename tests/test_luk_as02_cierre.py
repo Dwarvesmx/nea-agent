@@ -11,7 +11,7 @@ from app.crm import CrmClient
 from app.state import Conversation
 from app.tools import ToolRuntime
 from app.turn import _tool_loop
-from tests.presupuesto_luk_as02 import BASE, MODELO, LimiteOpenRouter, Medidor, PresupuestoLaboratorio
+from tests.presupuesto_luk_as02 import BASE, MODELO, TOPE_USD, LimiteOpenRouter, Medidor, PresupuestoLaboratorio
 
 
 async def test_presupuesto_acumulado_comparte_reservas_y_conserva_incertidumbre(tmp_path):
@@ -19,23 +19,24 @@ async def test_presupuesto_acumulado_comparte_reservas_y_conserva_incertidumbre(
     a = Medidor(archivo)
     b = Medidor(archivo)
     solicitudes = await asyncio.gather(
-        asyncio.to_thread(a.reservar, Decimal("1.8"), Decimal("3.50")),
-        asyncio.to_thread(b.reservar, Decimal("1.8"), Decimal("3.50")),
+        asyncio.to_thread(a.reservar, Decimal("2.1"), TOPE_USD),
+        asyncio.to_thread(b.reservar, Decimal("2.1"), TOPE_USD),
         return_exceptions=True,
     )
     aprobado = next(x for x in solicitudes if isinstance(x,int))
     assert sum(isinstance(x,PresupuestoLaboratorio) for x in solicitudes) == 1
     b.conciliar(aprobado,Decimal("1.25"))
     b.conciliar(aprobado,Decimal("0"))
-    a.reservar(Decimal("2.05"),Decimal("2.25"))
+    saldo = TOPE_USD - Decimal("1.25")
+    a.reservar(saldo - Decimal(".20"),saldo)
     with pytest.raises(PresupuestoLaboratorio):
-        Medidor(archivo).reservar(Decimal(".21"),Decimal("2.25"))
+        Medidor(archivo).reservar(Decimal(".21"),saldo)
 
 
 async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
     contador = 0
     saldo_proveedor = Decimal("1")
-    limite_proveedor = Decimal("3.50")
+    limite_proveedor = TOPE_USD
     periodo = "daily"
     limite = LimiteOpenRouter("clave-ficticia","sintetico",tmp_path/"ledger.sqlite")
     await limite.control.aclose()
@@ -58,10 +59,10 @@ async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
         with pytest.raises(PresupuestoLaboratorio, match="acumulado"):
             await limite.comprobar()
         periodo = None
-        limite_proveedor = Decimal("3.51")
+        limite_proveedor = TOPE_USD + Decimal(".01")
         with pytest.raises(PresupuestoLaboratorio, match="acumulado"):
             await limite.comprobar()
-        limite_proveedor = Decimal("3.50")
+        limite_proveedor = TOPE_USD
         await limite.comprobar()
         hooks={"request":[limite.antes],"response":[limite.despues]}
         async with httpx.AsyncClient(transport=transporte,event_hooks=hooks) as cliente:
@@ -261,6 +262,18 @@ def test_presupuesto_del_cliente_no_se_confunde_con_precio():
     assert runtime.importes_no_confirmados("Tienes $500 MXN disponibles. El servicio parte de $2,490 MXN.") == []
     assert runtime.importes_no_confirmados("El servicio cuesta $500 MXN.") == ["$500"]
     assert runtime.importes_no_confirmados("Tienes $500 MXN de anticipo.") == ["$500"]
+
+
+def test_reparacion_conserva_presupuesto_y_separa_precio_sin_fuente():
+    runtime = ComercialTools(None,"hilo","d","m",enabled=True,
+                             inbound_text="Tengo $3,000 MXN para arrancar.")
+    runtime.importes_confirmados = {249000}
+    borrador = "Tomaríamos tus **$3,000 MXN** como tope inicial. Paga $700 MXN al mes."
+    presupuesto, precio = runtime.observaciones(borrador)
+    assert "tu presupuesto de $3,000 MXN" in presupuesto
+    assert "$700" not in presupuesto and "$700" in precio and "$3,000" not in precio
+    assert runtime.observaciones("Usaríamos tu presupuesto de $3,000 MXN para evaluar el alcance.") == []
+    assert "importe por confirmar" in runtime.respuesta_verificada("El servicio cuesta $3,000 MXN.")
 
 
 async def test_busca_consulta_por_asunto_si_dos_comparten_titulo():
