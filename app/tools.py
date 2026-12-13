@@ -487,6 +487,7 @@ class ToolRuntime:
         comercial_enabled: bool = False,
         comercial_inbound_text: str | None = None,
         comercial_comprobantes: tuple[str, ...] = (),
+        comercial_materiales: tuple[tuple[str,str], ...] = (),
         adjunto_sin_peticion: bool = False,
         comercial_fragmentos: tuple[tuple[str, str], ...] = (),
     ) -> None:
@@ -506,6 +507,7 @@ class ToolRuntime:
             ctx.crm, crm_conversation_id, dispatch_id or "", comercial_inbound_id or "",
             enabled=bool(comercial_enabled and dispatch_id and comercial_inbound_id), inbound_text=comercial_inbound_text,
             comprobantes=comercial_comprobantes, zona=self._tz, fragmentos=comercial_fragmentos,
+            materiales=comercial_materiales,
         )
         self.comercial_ultimo_resultado: dict[str, Any] | None = None
         self._profile = profile or BusinessProfile()

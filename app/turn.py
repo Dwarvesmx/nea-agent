@@ -369,6 +369,7 @@ async def run_turn(
     parts: list[str] = []
     image_uris: list[str] = []
     comprobantes: list[str] = []
+    materiales_comerciales: list[tuple[str,str]] = []
     adjuntos_zernio = 0
     for m in inbound:
         if turno.dispatch_id and m.comprobante_zernio and m.wa_message_id and m.type in ('image', 'document') and m.media_mime in {
@@ -390,6 +391,10 @@ async def run_turn(
                     parts.append("[Hay más archivos que los que puedo leer en este turno. Pide que los envíen en otro mensaje.]")
                 continue
         part = await media.describe_item(ctx, m)
+        if local and m.wa_message_id and m.type in ("image","document") and (
+            part.image_data_uri or part.scan_pages or part.contenido_extraido
+        ):
+            materiales_comerciales.append((m.wa_message_id,m.type))
         if part.text:
             parts.append(part.text)
         if part.image_data_uri:
@@ -500,6 +505,7 @@ async def run_turn(
         comercial_inbound_text="\n".join(m.text for m in inbound if m.text) if inbound else None,
         comercial_fragmentos=tuple((m.wa_message_id,m.text) for m in inbound if m.wa_message_id and m.text),
         comercial_comprobantes=tuple(comprobantes),
+        comercial_materiales=tuple(materiales_comerciales),
         adjunto_sin_peticion=bool(adjuntos_zernio and not any((m.text or "").strip() for m in inbound)),
     )
     if comercial_disponible:

@@ -55,6 +55,7 @@ class MediaPart:
     text: str | None = None
     image_data_uri: str | None = None
     scan_pages: tuple[str, ...] = ()
+    contenido_extraido: bool = False
 
 
 def _caption_line(msg: InboundMessage, junto_a: str) -> str:
@@ -248,7 +249,8 @@ async def _document(ctx: AppContext, msg: InboundMessage) -> MediaPart:
         text=(
             f"[Documento '{filename}' del lead — contenido extraído]:"
             f"{_caption_line(msg, 'el documento')}\n{text.strip()[:PDF_MAX_CHARS]}"
-        )
+        ),
+        contenido_extraido=True,
     )
 
 

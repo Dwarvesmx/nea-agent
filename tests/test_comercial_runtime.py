@@ -71,6 +71,37 @@ async def test_modalidad_comercial_requiere_contrato_vocero_compatible(respx_moc
     assert json.loads(preparar.calls[0].request.content)["propuesta"] == solicitud
     await crm.aclose()
 
+async def test_ampliacion_con_material_usa_referencias_del_despacho_y_conserva_respuesta(respx_mock):
+    import json
+    from app.comercial_v1 import ComercialTools
+
+    url = "http://crm.test/api/bot/comercial"
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    respx_mock.get(url).respond(200, json={"continuidadConsultas": True, "consultas": [{
+        "id": "folio", "proyecto": "Taller", "tipo": "alcance", "estado": "en_revision",
+        "respuesta": "Necesitamos el catálogo.", "informacionNueva": True,
+    }]})
+    guardar = respx_mock.post(url).respond(200, json={
+        "consultaId": "folio", "estado": "en_revision", "resultadoNegocio": "consulta_ampliada",
+        "materialesVinculados": 1,
+    })
+    tools = ComercialTools(crm, "conv", "despacho", "foto", enabled=True,
+                           fragmentos=(("texto", "Aquí están los productos"), ("foto", "")),
+                           materiales=(("foto", "image"),))
+    await tools.execute("comercial_catalogo", {}, "contexto")
+    consultada = await tools.execute("comercial_consultar_interna", {"consultaId": "folio"}, "leer")
+    assert consultada["data"]["respuestaAnterior"] == "Necesitamos el catálogo."
+    args = {"proyecto": "Taller", "tipo": "alcance", "consulta": "Entregó el catálogo.", "consultaId": "folio"}
+    rechazado = await tools.execute("comercial_consulta_interna", {**args, "materiales": ["ajena"]}, "ajeno")
+    assert rechazado["error"] == "material_consulta_no_acreditado" and not guardar.called
+    await tools.execute("comercial_consulta_interna", {**args, "materiales": ["foto"]}, "guardar")
+    assert guardar.called
+    payload = json.loads(guardar.calls.last.request.content)
+    assert (payload["consultaId"], payload["mensajeOrigenId"], payload["dispatchId"], payload["materiales"]) == (
+        "folio", "texto", "despacho", ["foto"],
+    )
+    await crm.aclose()
+
 
 async def test_documento_sin_peticion_no_puede_ordenar_cotizacion(respx_mock):
     from app.turn import _tool_loop

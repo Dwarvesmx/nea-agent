@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from time import monotonic
@@ -155,6 +156,11 @@ async def main():
             if not dorado.get("parafrasis"):
                 raise PresupuestoLaboratorio("El caso no tiene una paráfrasis ensayable")
             dorado={**dorado,"mensajes":dorado["parafrasis"]}
+    comparar_perfil = bool(dorado and etiqueta.endswith("-perfiles"))
+    if comparar_perfil:
+        instrucciones["anterior"] = subprocess.check_output(
+            ["git","show","bfe0443:docs/lukas-asesor-v1.md"], encoding="utf-8",
+        )
     results=[]
     async with httpx.AsyncClient(timeout=40) as fixtures:
         async def scenario(name,text,estado=None,fail=False,history=None,variante="A"):
@@ -173,11 +179,14 @@ async def main():
             flujo=(dorado or {}).get("flujo_decision") or {}
             r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'} else 'citas',
                 'preguntaContextual':caso_decision.get("pregunta"),'ofertaContextual':caso_decision.get("oferta"),
-                'flujoDecision':bool(flujo)});r.raise_for_status();ids=r.json();conv=ids['conversationId']
+                'flujoDecision':bool(flujo),'retornoConsulta':(dorado or {}).get("retornoConsulta")});r.raise_for_status();ids=r.json();conv=ids['conversationId']
             async def message(t,direction='in'):
                 r=await fixtures.post(url+'/fixture/message',json={'conversationId':conv,'text':t,'direction':direction,'turnoContextual':bool(caso_decision)});r.raise_for_status();return r.json()['id']
             crm=TrazaCrm(url,fail);tracked=TrazaModelo(llm)
             messages=[{'role':'system','content':build_system_prompt(profile=profile,context=None,conv=Conversation(1,'barberia-sintetica'),agenda=False,comercial=True,tz=ZoneInfo('America/Mexico_City'))}]
+            if retorno := (dorado or {}).get("retornoConsulta"):
+                messages.extend([{"role":"user","content":retorno["origen"]},
+                                 {"role":"assistant","content":retorno["respuesta"]}])
             if caso_decision:
                 messages.extend([{'role':'user','content':'Mi negocio de comida tiene $2,000 con flexibilidad. Quiero evaluar difusión.'},
                     {'role':'assistant','content':caso_decision["pregunta"]}])
@@ -260,6 +269,10 @@ async def main():
             state=(await fixtures.get(url+'/fixture/state',params={'conversationId':conv})).json()
             errors=[]
             if dorado:
+                if dorado.get("retornoConsulta") and not any(
+                    e["action"]=="consulta_contexto" and (e["data"] or {}).get("reanuda") is True for e in state["eventos"]
+                ):
+                    errors.append("no se amplió la evaluación tras la resolución")
                 excepciones = dorado["excepciones"]
                 if excepciones is not None and len(state.get("consultas",[]))!=excepciones:
                     errors.append("consultas internas distintas del alcance esperado")
@@ -415,7 +428,8 @@ async def main():
             turnos=dorado["mensajes"]
             if dorado.get("rafaga"):
                 turnos=["\n".join(turnos)]
-            await scenario(etiqueta.split("-",1)[0],turnos[0],history=turnos[1:])
+            for variante in (("anterior","A") if comparar_perfil else ("A",)):
+                await scenario(etiqueta.split("-",1)[0],turnos[0],history=turnos[1:],variante=variante)
         for variante in (("A",) if focal else ("A","B") if laboratorio else ()):
             await scenario("perfumes_luk_as02", "Vendo perfumes artesanales. ¿Por dónde me conviene empezar a promocionarlos?",
             estado="pendiente", history=[
@@ -526,7 +540,7 @@ async def main():
     if limite is not None:
         await limite.control.aclose()
     if focal and modo in {"comparativa","dorados"}:
-        assert len(results) == 1, "La comparación requiere un recorrido registrado"
+        assert len(results) == (2 if comparar_perfil else 1), "La comparación requiere los recorridos registrados"
     assert not any(r['errors'] for r in results), 'Consulta evidencia local de los casos fallidos.'
 
 asyncio.run(main())

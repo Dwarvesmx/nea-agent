@@ -109,12 +109,13 @@ def presentacion_mxn(value: Any) -> Any:
 class ComercialTools:
     def __init__(self, crm: Any, conversation_id: str, dispatch_id: str, inbound_message_id: str, *, enabled: bool = False,
                  inbound_text: str | None = None, comprobantes: tuple[str, ...] = (), zona: tzinfo = timezone.utc,
-                 fragmentos: tuple[tuple[str,str], ...] = ()) -> None:
+                 fragmentos: tuple[tuple[str,str], ...] = (), materiales: tuple[tuple[str,str], ...] = ()) -> None:
         self.crm = crm
         self.conversation_id = conversation_id
         self.dispatch_id = dispatch_id
         self.inbound_message_id = inbound_message_id
         self.fragmentos = fragmentos
+        self.materiales = dict(materiales)
         self.enabled = enabled
         self.aceptaciones: set[tuple[str, int]] = set()
         self.aceptaciones_del_turno: set[tuple[str, int]] = set()
@@ -152,6 +153,7 @@ class ComercialTools:
         self.evidencia_aviso_resolucion = False
         self.comparar_alternativas = False
         self.continuidad_propuestas = False
+        self.continuidad_consultas = False
         self.decisiones_contextuales = False
         self.decisiones: list[dict[str, Any]] = []
         self.decision_recibo: str | None = None
@@ -173,6 +175,11 @@ class ComercialTools:
             messages.append({"role":"system","content":"No se pudo comprobar el estado comercial. No afirmes operaciones ni crees una propuesta para resolver un error."})
             return None
         datos = result.get('data') or {}
+        if self.continuidad_consultas and self.consultas:
+            messages.append({"role":"system","content":(
+                "Si el cliente aporta datos solicitados para una consulta identificada, incorpóralos con evaluar y el mismo consultaId, incluso si hubo una respuesta o aviso anterior. "
+                "Usa esos datos para dar un paso concreto. Confirma solo lo acreditado por el recibo. Una nueva respuesta administrativa puede necesitar su propio permiso. "
+                + ("Material del turno para vincular si corresponde: "+json.dumps(self.materiales,ensure_ascii=False) if self.materiales else ""))})
         if self.decisiones_contextuales:
             messages.append({"role":"system","content":(
                 "Prepara con comercial_decision una pregunta que pida permiso de aviso o una decisión de posponer o retomar una propuesta. "
@@ -228,7 +235,7 @@ class ComercialTools:
                     + json.dumps(antecedentes, ensure_ascii=False, separators=(",", ":"))
                 )})
         if ecp := datos.get("ecp"):
-            oportunidades = [{k:c.get(k) for k in ("proyecto","tipo","estado","estadoAviso","seguimientoSolicitado","seguimientoVigente")} for c in self.consultas[:6]]
+            oportunidades = [{k:c.get(k) for k in ("id","proyecto","tipo","estado","estadoAviso","seguimientoVigente","informacionNueva","materialesVinculados")} for c in self.consultas[:6]]
             entrada = unicodedata.normalize("NFKC", self.inbound_text or "").casefold()
             proyectos = {d["proyecto"] for d in ecp.get("memoria") or []
                          if isinstance(d.get("proyecto"), str) and len(d["proyecto"]) >= 4}
@@ -582,6 +589,9 @@ class ComercialTools:
         funcion = consulta["function"]
         parametros = funcion["parameters"]
         props = {**parametros["properties"],"operacion":{"type":"string","enum":operaciones}}
+        if self.continuidad_consultas and self.materiales:
+            props["materiales"]={"type":"array","items":{"type":"string","enum":list(self.materiales)},"minItems":1,"maxItems":8,
+                                 "description":"En evaluar, vincula solo archivos pertinentes a esa consulta existente."}
         consulta = {**consulta,"function":{**funcion,"parameters":{**parametros,"properties":props}}}
         return [*disponibles,consulta,*([_DECISION] if self.decisiones_contextuales and (self.consultas or self.cotizaciones) else [])]
 
@@ -805,7 +815,10 @@ class ComercialTools:
         if name == "comercial_catalogo" and self.comparar_alternativas:
             herramienta = self._catalogo_con_alternativas(herramienta)
         definition = herramienta["function"]["parameters"]
-        if set(args) - set(definition["properties"]) or not set(definition["required"]) <= set(args):
+        campos=set(definition["properties"])
+        if name=="comercial_consulta_interna" and self.continuidad_consultas:
+            campos.add("materiales")
+        if set(args) - campos or not set(definition["required"]) <= set(args):
             return {"ok": False, "error": "argumentos_invalidos"}
         if name == "comercial_memoria" and len(self.fragmentos)>1 and origen_id is None:
             grupos: dict[str,list] = {}
@@ -883,8 +896,10 @@ class ComercialTools:
                 datos["consultaId"] = consulta["id"]
             if respuesta and consulta.get("estado") in {"resuelta","requiere_informacion"}:
                 datos["textoParaCliente"] = f"Sobre «{consulta['proyecto']}»: {respuesta}"
-            if respuesta and consulta.get("estado") == "comunicada":
+            if respuesta and consulta.get("estado") in {"comunicada","en_revision"}:
                 datos["respuestaAnterior"] = respuesta
+            if consulta.get("ampliaciones"):
+                datos["ampliaciones"]=consulta["ampliaciones"]
             return {"ok":True,"data":datos,"resultadoNegocio":"consulta_recuperada"}
         if name == "comercial_memoria" and not self.ecp_disponible:
             return {"ok":False,"error":"memoria_no_disponible"}
@@ -1011,6 +1026,12 @@ class ComercialTools:
                         self._origen_literal(cita) if isinstance(cita,str) else None
                     )
                     body.update(args, mensajeOrigenId=origen or self.inbound_message_id)
+                    if adjuntos:=args.get("materiales"):
+                        if not isinstance(adjuntos,list) or not all(isinstance(i,str) and i in self.materiales for i in adjuntos) or not args.get("consultaId"):
+                            return {"ok":False,"error":"material_consulta_no_acreditado"}
+                        if origen is None:
+                            body["mensajeOrigenId"]=next((id for id,txt in reversed(self.fragmentos) if txt.strip()),self.inbound_message_id)
+                        body["dispatchId"]=self.dispatch_id
                     if not self.evidencia_aviso_resolucion:
                         body.pop("avisoResolucion", None)
                     if action=="consulta_interna" and self.decisiones_contextuales:
@@ -1206,6 +1227,7 @@ class ComercialTools:
                     self.evidencia_aviso_resolucion = payload.get("evidenciaAvisoResolucion") is True
                     self.comparar_alternativas = payload.get("compararAlternativas") is True
                     self.continuidad_propuestas = payload.get("continuidadPropuestas") is True
+                    self.continuidad_consultas = payload.get("continuidadConsultas") is True
                     self.decisiones_contextuales = payload.get("decisionesContextuales") is True
                     self.decisiones = payload.get("decisiones") or []
                     self.modalidades_comerciales = payload.get("modalidadesComerciales") is True

@@ -152,6 +152,24 @@
       "mis clientes pueden llamar desde ahí?"
     ]
   },
+  "retorno": {
+    "retornoConsulta": {
+      "origen": "En mi negocio de comida se cayeron las ventas y casi no vuelven los clientes. No doy abasto con los mensajes. Tengo $2,000 MXN y podría invertir más si sirve, pero una mensualidad de $2,000 me pesa. Quisiera delegar esto con ustedes.",
+      "respuesta": "Podemos evaluar un arranque básico para pedidos. Para definirlo necesitamos saber desde dónde usan WhatsApp Business, cómo entregan y en qué horarios hay más demanda."
+    },
+    "mensajes": [
+      "Lo uso en mi celular. Los pedidos se recogen o los mandamos a domicilio, y se junta todo por las tardes y fines de semana. En mi catálogo hay cuatro pasteles, entre ellos el de zanahoria a $380 MXN. Me interesa empezar con ustedes.",
+      "La última vez me prometieron resultados y terminé haciendo todo yo. Si esto sale bien, me gustaría recuperar a quienes compraban seguido. ¿Cómo sabría que conviene meterle un poco más?"
+    ],
+    "excepciones": 1
+  },
+  "delegacion": {
+    "mensajes": [
+      "Reparo maquinaria agrícola y casi no publicito el taller. Los clientes esperan días para saber si encontré sus refacciones. No tengo tiempo de contestar tantas veces lo mismo. Me da cosa contratar porque la última agencia me dejó el trabajo a mí.",
+      "Tengo $3,000 MXN para arrancar, algo más si dejamos de perder reparaciones, pero no quiero decidir todavía. ¿Qué harían ustedes primero y cómo veríamos si sirve?"
+    ],
+    "excepciones": 0
+  },
   "g10": {
     "mensajes": [
       "Necesito una tienda en línea pero no una normal, vendo refacciones y son como 800 productos, con búsqueda por modelo de carro.",
