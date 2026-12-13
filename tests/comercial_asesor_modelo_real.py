@@ -277,6 +277,10 @@ async def main():
             state=(await fixtures.get(url+'/fixture/state',params={'conversationId':conv})).json()
             errors=[]
             if dorado:
+                if etiqueta=="delegacion-presupuesto-final" and (
+                    "$3,000" not in outputs[-1] or "importe por confirmar MXN" in outputs[-1]
+                ):
+                    errors.append("el monto explícito de inversión no llegó a la respuesta de alcance")
                 if dorado.get("retornoConsulta") and not any(
                     e["action"]=="consulta_contexto" and (e["data"] or {}).get("reanuda") is True for e in state["eventos"]
                 ):

@@ -482,8 +482,8 @@ class ComercialTools:
         def es_presupuesto(m, cantidad):
             if cantidad not in presupuestos:
                 return False
-            antes=text[max(0,m.start()-85):m.start()]
-            despues=text[m.end():m.end()+45]
+            antes=text[max(0,m.start()-85):m.start()].replace("**","").replace("__","")
+            despues=text[m.end():m.end()+45].replace("**","").replace("__","")
             referencia_cliente = re.search(
                 r"(?:presupuesto(?:\s+de)?|tienes|puedes invertir|puedes gastar|(?:mas|más|dentro|cerca) de tus)\s*$",
                 antes,re.I,

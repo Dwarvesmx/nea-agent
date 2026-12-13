@@ -273,7 +273,10 @@ def test_reparacion_conserva_presupuesto_y_separa_precio_sin_fuente():
     assert "tu presupuesto de $3,000 MXN" in presupuesto
     assert "$700" not in presupuesto and "$700" in precio and "$3,000" not in precio
     assert runtime.observaciones("Usaríamos tu presupuesto de $3,000 MXN para evaluar el alcance.") == []
+    respuesta = "Tu presupuesto de **$3,000 MXN** sería el tope para plantear el arranque."
+    assert runtime.respuesta_verificada(respuesta) == respuesta
     assert "importe por confirmar" in runtime.respuesta_verificada("El servicio cuesta $3,000 MXN.")
+    assert "importe por confirmar" in runtime.respuesta_verificada("Tienes **$3,000 MXN** de anticipo.")
 
 
 async def test_busca_consulta_por_asunto_si_dos_comparten_titulo():
