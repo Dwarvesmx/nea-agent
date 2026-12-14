@@ -134,6 +134,15 @@ def test_prompt_minimo_advierte_falta_de_conocimiento():
     assert "(sin entradas todavía)" in system
 
 
+def test_prompt_recibe_perfil_completo_en_limite_utf16():
+    texto = "á🚜\n" * 6000
+    assert len(texto.encode("utf-16-le")) // 2 == 24_000
+    perfil = profile_from_payload({"profile": {"instructions": texto, "escalationRules": "é" * 4000}}, default_name="Lukas")
+    prompt = build_system_prompt(profile=perfil, context=None, conv=_conv())
+    assert perfil.instructions == texto
+    assert "Instrucciones del negocio:\n" + texto in prompt
+
+
 @pytest.mark.parametrize("kb", [None, "  "])
 def test_has_knowledge_falso_con_kb_vacio(kb):
     assert not BusinessProfile(kb_text=kb).has_knowledge

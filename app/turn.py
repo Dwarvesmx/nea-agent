@@ -296,6 +296,12 @@ async def run_turn(
         await _run_reset(ctx, conv, identity)
         return
 
+    comercial_disponible = bool(
+        os.getenv("NEA_COMERCIAL_V1_ENABLED") == "true"
+        and not prueba and not getattr(settings, "cloud_mode", False)
+        and turno and turno.dispatch_id and inbound and inbound[-1].wa_message_id
+    )
+
     # --- Gate 1.5: conversación ya cerrada por no ir a ningún lado --------
     # El agente ya se despidió amable; contestarle el relleno ("gracias",
     # "ok", un emoji) sería perseguir. Pero el cierre no es para siempre: un
@@ -306,7 +312,7 @@ async def run_turn(
         enfriando = utcnow() - conv.stalled_at < timedelta(
             hours=settings.stall_cooldown_hours
         )
-        if enfriando and not any(trae_contenido(m.type, m.text) for m in inbound):
+        if not comercial_disponible and enfriando and not any(trae_contenido(m.type, m.text) for m in inbound):
             logger.info(
                 "turno %s: relleno tras el cierre por falta de rumbo — silencio",
                 identity,
@@ -428,11 +434,6 @@ async def run_turn(
     # La zona es la del negocio de ESTE turno (la manda el CRM), no la de la
     # instancia: una Nea atiende a negocios de zonas distintas.
     tz = zona_del_negocio(context, _agent_tz(settings))
-    comercial_disponible = bool(
-        os.getenv("NEA_COMERCIAL_V1_ENABLED") == "true"
-        and not prueba and not getattr(settings, "cloud_mode", False)
-        and turno and turno.dispatch_id and inbound and inbound[-1].wa_message_id
-    )
     system = build_system_prompt(
         profile=profile,
         context=context,
@@ -474,12 +475,11 @@ async def run_turn(
         for m in recientes
         if m.role == "user" and m.id > conv.stall_since_message_id
     ]
-    cerrar_sin_rumbo = streak < 3 and sin_rumbo(
+    cerrar_sin_rumbo = not comercial_disponible and streak < 3 and sin_rumbo(
         del_lead,
         conv.phase,
         racha=settings.stall_filler_streak,
-        # La fase de descubrimiento puede abarcar varios proyectos comerciales.
-        max_mensajes=0 if comercial_disponible else settings.stall_max_turns,
+        max_mensajes=settings.stall_max_turns,
     )
     if cerrar_sin_rumbo:
         logger.info(

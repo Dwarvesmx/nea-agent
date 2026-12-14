@@ -13,6 +13,29 @@ from app.tools import ToolRuntime
 from app.turn import _tool_loop
 from tests.presupuesto_luk_as02 import BASE, MODELO, TOPE_USD, LimiteOpenRouter, Medidor, PresupuestoLaboratorio
 
+async def test_aprobacion_usa_recibo_contextual_con_version_exacta(respx_mock):
+    url = "https://crm.invalid/api/bot/comercial"
+    crm = CrmClient("https://crm.invalid", "clave-sintetica")
+    evidencia = "Va, me avisas porfa. Ojalá podamos empezar pronto"
+    ruta = respx_mock.post(url).respond(200,json={
+        "decisionId":"pregunta","mensajePreguntaId":"salida","resultadoNegocio":"aviso_aprobacion_autorizado",
+        "cotizacionId":"cotizacion","version":1,
+    })
+    runtime=ComercialTools(crm,"hilo","despacho","respuesta",enabled=True,fragmentos=(("respuesta",evidencia),))
+    runtime.decisiones_contextuales=runtime.aviso_aprobacion_contextual=True
+    runtime.decisiones=[{"decisionId":"pregunta","cotizacionId":"cotizacion","version":1,"operacion":"aviso_aprobacion"}]
+    args={"operacion":"responder","decisionId":"pregunta","decision":"confirmar","evidencia":evidencia,
+          "cotizacionId":"cotizacion","version":1}
+    assert not (await runtime.execute("comercial_decision",{**args,"version":2},"version-ajena"))["ok"]
+    assert not (await runtime.execute("comercial_decision",{**args,"evidencia":"No está en el mensaje"},"x"))["ok"]
+    assert (await runtime.execute("comercial_decision",args,"y"))["ok"]
+    assert json.loads(ruta.calls.last.request.content)["action"]=="decision_responder"
+    assert "si se aprueba" in runtime.decision_recibo
+    runtime.cotizacion_consultada=("abc123",1)
+    asesoramiento="Puedes reunir las fotos que quieras usar para mostrar tu trabajo."
+    assert await runtime.finalizar(asesoramiento)==asesoramiento
+    await crm.aclose()
+
 
 async def test_presupuesto_acumulado_comparte_reservas_y_conserva_incertidumbre(tmp_path):
     archivo = tmp_path / "laboratorio.sqlite"

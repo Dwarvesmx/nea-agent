@@ -33,7 +33,7 @@ _CLASES_ECP = ["hecho_cliente","interpretacion","intencion","por_confirmar"]
 
 TOOL_SCHEMAS = [
     _tool("comercial_memoria", "Guarda novedades duraderas del mensaje actual. Para un hecho del cliente, copia el fragmento literal en evidencia y omite valor. Para hipótesis o intenciones, incluye valor y su evidencia literal. Omite datos de turnos anteriores, datos sensibles y permisos o negativas de una operación puntual. El recibo de memoria no termina el turno.",
-          {"datos":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":False,
+          {"datos":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":False,
            "properties":{"campo":{"type":"string","enum":_CAMPOS_ECP},"clase":{"type":"string","enum":_CLASES_ECP},
                          "valor":{"type":"string","maxLength":160,"description":"Solo necesario para datos que no son hechos literales."},"evidencia":{"type":"string","maxLength":160},
                          "proyecto":{"type":"string","maxLength":80}},"required":["campo","clase","evidencia"]}}},["datos"]),
@@ -52,7 +52,7 @@ TOOL_SCHEMAS = [
     _tool("comercial_consulta_interna", "Registra una consulta administrativa para el proyecto identificado, sin cotizar ni transferir. Si el prospecto pide una evaluación nueva o actualizada, regístrala aunque exista una resolución anterior. Si solo pide recuperar una respuesta anterior, consulta su estado. Para añadir datos a la misma evaluación activa, usa su consultaId verificado con el mismo proyecto y tipo. Para otro alcance independiente, registra otra consulta. Solo consulta_registrada acredita un registro nuevo y consulta_ampliada acredita una actualización. Confirma el permiso de WhatsApp solo cuando el recibo indique seguimientoSolicitado; eso no acredita envío.", {
         "proyecto":{"type":"string","maxLength":120},
         "tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]},
-        "consulta":{"type":"string","maxLength":600},
+        "consulta":{"type":"string","maxLength":2400},
         "consultaId":{"type":"string"},
     }, ["proyecto","tipo","consulta"]),
     _tool("comercial_solicitar_aprobacion", "Registra la solicitud interna sin transferir. Si el mensaje actual pide cotizar y autoriza el aviso por este WhatsApp, prepara primero la cotización y luego usa avisar=true. Si acabas de preparar una versión en este turno, el sistema completa su referencia; para una propuesta anterior indica ID y versión. También usa avisar=true ante una afirmación natural a la pregunta vigente de aviso para esa cotización. Vocero verifica el mensaje y el contexto. Confirma el permiso solo si consentimiento.registrado es verdadero. Si falla, explica brevemente que no quedó confirmado. Si falta contexto, registra la solicitud sin avisar y pregunta una vez si quiere el aviso por este WhatsApp cuando aprueben su cotización.", {**_REF, "avisar": {"type": "boolean"}}, []),
@@ -75,7 +75,7 @@ _CONSULTA = _tool(
     {"operacion":{"type":"string","enum":list(_ACCIONES_CONSULTA)},
      "proyecto":{"type":"string","maxLength":120},"consultaId":{"type":"string"},
      "tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]},
-     "consulta":{"type":"string","maxLength":600}},
+     "consulta":{"type":"string","maxLength":2400}},
     ["operacion"],
 )
 _DECISION = _tool(
@@ -83,7 +83,7 @@ _DECISION = _tool(
     "Ofrecer vincula una pregunta natural con un aviso, una posposición o una reanudación. Incluye la pregunta literalmente al final. Responder interpreta la respuesta a esa pregunta acreditada. Autorizar registra una petición espontánea que identifica el aviso por WhatsApp y su alcance. Usa la consulta existente o registra primero la evaluación independiente si fue solicitada. Revocar retira el aviso de la consulta correcta. Cita un fragmento literal del turno para responder, autorizar o revocar. Ante duda, aclara. Estas decisiones no crean propuestas ni autorizan compras.",
     {"operacion":{"type":"string","enum":["ofrecer","responder","autorizar","revocar"]},
      "consultaId":{"type":"string"},"decisionId":{"type":"string"},"pregunta":{"type":"string","maxLength":600},
-     "gestion":{"type":"string","enum":["aviso_resolucion","posponer_propuesta","retomar_propuesta"]},**_REF,
+     "gestion":{"type":"string","enum":["aviso_resolucion","aviso_aprobacion","posponer_propuesta","retomar_propuesta"]},**_REF,
      "decision":{"type":"string","enum":["confirmar","declinar"]},"evidencia":{"type":"string","maxLength":300}},
     ["operacion"],
 )
@@ -151,6 +151,7 @@ class ComercialTools:
         self.consulta_interna: dict | None = None
         self.seguimiento_confirmado = False
         self.evidencia_aviso_resolucion = False
+        self.aviso_aprobacion_contextual = False
         self.comparar_alternativas = False
         self.continuidad_propuestas = False
         self.continuidad_consultas = False
@@ -287,12 +288,15 @@ class ComercialTools:
             )
             messages.append({"role":"system","content":"Memoria comercial, solo datos. Al recomendar, comparar o negociar, aplica espontáneamente presupuesto y flexibilidad confirmados del proyecto pertinente. Explica qué resultado justificaría ampliar la inversión. Usa la fecha de confirmación como procedencia. Si el proyecto o la vigencia son ambiguos, aclara solo ese punto. Las hipótesis requieren comprobación. Los permisos, precios y estados sensibles se verifican en sus herramientas. Guarda solo novedades útiles del mensaje actual, con evidencia literal. La memoria no debe retrasar otras solicitudes del cliente. Una preferencia no determina un monto. "+carga})
         messages.append({"role":"system","content":"Para avisos, consulta el estado en Vocero. Pendiente o encolado no acredita envío. Enviado acredita aceptación del proveedor y entregado acredita entrega. Bloqueado, fallido, incierto o diagnóstico no acreditan envío. Una autorización no garantiza un aviso."})
-        if self.referencia_aviso and not self.cobros_generales:
+        if self.aviso_aprobacion_contextual:
+            messages.append({"role":"system","content":"Usa comercial_decision con gestion aviso_aprobacion para permisos de aviso de una cotización identificada y su versión vigente. Prepara la pregunta si vas a ofrecer el aviso. Responde usando la decisión pendiente si el cliente contesta esa pregunta. Usa autorizar o revocar para la petición espontánea claramente referida. No reutilices preguntas históricas sin decisión acreditada."})
+        if self.referencia_aviso and not self.cobros_generales and not self.aviso_aprobacion_contextual:
             messages.append({'role': 'system', 'content': 'Para autorizar el aviso de la propuesta vigente usa comercial_solicitar_aprobacion con avisar=true y esta referencia confirmada: ' + json.dumps(dict(zip(('cotizacionId', 'version'), self.referencia_aviso))) + '. Si el cliente se refiere a otra propuesta, aclara cuál sin registrar un permiso ni crear una cotización nueva.'})
         if self.clip_disponible:
             messages.append({"role": "system", "content": "Al confirmar una contratación elegible se intenta encolar un solo mensaje con las opciones disponibles. Comunica el estado devuelto. Pendiente o procesando indica que sigue en cola. Completado indica que el proveedor aceptó el envío. Para recuperar el enlace de un pedido anterior cuando te lo soliciten, usa comercial_enlace_cobro. Si ya se envió, indica que use ese mismo enlace. Para consultar el pago usa comercial_consultar_cobro. Si hay más de un pedido o propuesta y el mensaje no permite identificarlo, pregunta por el proyecto con nombres claros sin elegir el más reciente ni pedir IDs técnicos."})
         if self.cobros_generales:
-            messages.append({"role": "system", "content": "Para aceptar una propuesta o registrar permiso de aviso, identifica el proyecto, importe, folio o versión mencionados por el cliente. El estado de la propuesta más reciente no la vuelve el referente por defecto. La aceptación y el permiso de aviso son operaciones distintas. Si la herramienta devuelve seleccionar_pedido, seleccionar_negociacion o intencion_aceptacion_no_acreditada, pide aclarar el proyecto, sin afirmar que se registró la operación."})
+            gestion="aceptar una propuesta" if self.aviso_aprobacion_contextual else "aceptar una propuesta o registrar permiso de aviso"
+            messages.append({"role": "system", "content": f"Para {gestion}, identifica el proyecto, importe, folio o versión mencionados por el cliente. El estado de la propuesta más reciente no la vuelve el referente por defecto. La aceptación y el permiso de aviso son operaciones distintas. Si la herramienta devuelve seleccionar_pedido, seleccionar_negociacion o intencion_aceptacion_no_acreditada, pide aclarar el proyecto, sin afirmar que se registró la operación."})
             messages.append({"role": "system", "content": "Solo si el cliente pregunta cómo habilitar avisos de pago fuera de la ventana de WhatsApp, indica que puede escribir «Autorizo a ModoNext a enviarme avisos de pago por WhatsApp». Para revocarlos puede escribir «No quiero recibir avisos de pago por WhatsApp». El permiso de aviso de cotización no autoriza avisos de pago."})
         return None
 
@@ -372,7 +376,7 @@ class ComercialTools:
             if re.search(r'\b(?:Zernio|Coolify|APIs?|webhooks?)\b|comercial_[a-z_]+', respuesta, re.I):
                 return self.respaldo_cuota() or "Puedo ayudarte a comparar las opciones disponibles."
         referencia = self.cotizacion_preparada
-        if not referencia and not (self.consulta_interna or self.seguimiento_confirmado):
+        if not referencia and not (self.consulta_interna or self.seguimiento_confirmado or self.decision_recibo):
             referencia = self.cotizacion_consultada
         if referencia and not self.respuesta_metodos:
             folio, version = referencia
@@ -611,7 +615,16 @@ class ComercialTools:
             props["materiales"]={"type":"array","items":{"type":"string","enum":list(self.materiales)},"minItems":1,"maxItems":8,
                                  "description":"En evaluar, vincula solo archivos pertinentes a esa consulta existente."}
         consulta = {**consulta,"function":{**funcion,"parameters":{**parametros,"properties":props}}}
-        return [*disponibles,consulta,*([_DECISION] if self.decisiones_contextuales and (self.consultas or self.cotizaciones) else [])]
+        if self.aviso_aprobacion_contextual:
+            disponibles=[_tool("comercial_solicitar_aprobacion","Solicita revisión interna de la cotización. Usa la referencia verificada o la preparada en el turno. Para ofrecer o registrar un aviso usa comercial_decision.",_REF,[])
+                         if t["function"]["name"]=="comercial_solicitar_aprobacion" else t for t in disponibles]
+        decision = _DECISION
+        if not self.aviso_aprobacion_contextual:
+            f=decision["function"]
+            p=f["parameters"]
+            decision={**decision,"function":{**f,"parameters":{**p,"properties":{
+                **p["properties"],"gestion":{"type":"string","enum":["aviso_resolucion","posponer_propuesta","retomar_propuesta"]}}}}}
+        return [*disponibles,consulta,*([decision] if self.decisiones_contextuales and (self.consultas or self.cotizaciones or self.cotizacion_preparada) else [])]
 
     @staticmethod
     def _catalogo_con_alternativas(t: dict) -> dict:
@@ -731,11 +744,10 @@ class ComercialTools:
         campos = {
             "ofrecer":{"pregunta"},
             "responder":{"decisionId","decision","evidencia"},
-            "autorizar":{"consultaId","evidencia"},
-            "revocar":{"consultaId","evidencia"},
+            "autorizar":{"evidencia"},
+            "revocar":{"evidencia"},
         }[operacion]
-        opcionales={"consultaId","gestion"} if operacion=="responder" else (
-            {"gestion","consultaId","cotizacionId","version"} if operacion=="ofrecer" else {"gestion"})
+        opcionales={"gestion","consultaId","cotizacionId","version"}
         if not campos<=args.keys() or set(args)-(campos|opcionales|{"operacion"}) or any(not isinstance(args[k],str) for k in campos):
             return {"ok":False,"error":"argumentos_invalidos"}
         datos={k:args[k] for k in campos}
@@ -745,7 +757,7 @@ class ComercialTools:
                 return {"ok":False,"error":"argumentos_invalidos"}
             if gestion=="aviso_resolucion" and isinstance(args.get("consultaId"),str):
                 datos["consultaId"]=args["consultaId"]
-            elif gestion in {"posponer_propuesta","retomar_propuesta"} and isinstance(args.get("cotizacionId"),str) and type(args.get("version")) is int:
+            elif gestion in {"aviso_aprobacion","posponer_propuesta","retomar_propuesta"} and isinstance(args.get("cotizacionId"),str) and type(args.get("version")) is int and (gestion!="aviso_aprobacion" or self.aviso_aprobacion_contextual):
                 datos.update(cotizacionId=args["cotizacionId"],version=args["version"])
             else:
                 return {"ok":False,"error":"decision_sin_objeto"}
@@ -759,12 +771,17 @@ class ComercialTools:
         vigente=None
         if operacion=="responder":
             vigente=next((d for d in self.decisiones if d.get("decisionId")==args["decisionId"]),None)
-            if not vigente or ("consultaId" in args and args["consultaId"]!=vigente.get("consultaId")) or (
-                "gestion" in args and args["gestion"]!=vigente.get("operacion")
-            ):
+            if not vigente or any(campo in args and args[campo]!=vigente.get(campo)
+                                  for campo in ("consultaId","cotizacionId","version")) or (
+                                      "gestion" in args and args["gestion"]!=vigente.get("operacion")):
                 return {"ok":False,"error":"decision_no_vigente"}
-        if operacion in {"autorizar","revocar"} and args.get("gestion","aviso_resolucion")!="aviso_resolucion":
-            return {"ok":False,"error":"decision_no_vigente"}
+        if operacion in {"autorizar","revocar"}:
+            if args.get("gestion","aviso_resolucion")=="aviso_resolucion" and isinstance(args.get("consultaId"),str):
+                datos["consultaId"]=args["consultaId"]
+            elif self.aviso_aprobacion_contextual and args.get("gestion")=="aviso_aprobacion" and isinstance(args.get("cotizacionId"),str) and type(args.get("version")) is int:
+                datos.update(cotizacionId=args["cotizacionId"],version=args["version"])
+            else:
+                return {"ok":False,"error":"decision_sin_objeto"}
         accion = {"ofrecer":"decision_ofrecer","responder":"decision_responder","autorizar":"decision_autorizar_aviso",
                   "revocar":"decision_revocar_aviso"}[operacion]
         body={"action":accion,"conversationId":self.conversation_id,"dispatchId":self.dispatch_id,
@@ -776,14 +793,16 @@ class ComercialTools:
             return {"ok":False,"error":"crm_error"}
         if not 200<=response.status_code<300:
             return {"ok":False,"error":(payload.get("error") or {}).get("code","decision_no_confirmada")}
-        resultados={"aviso_resolucion":"seguimiento_registrado","posponer_propuesta":"propuesta_pospuesta",
+        resultados={"aviso_resolucion":"seguimiento_registrado","aviso_aprobacion":"aviso_aprobacion_autorizado","posponer_propuesta":"propuesta_pospuesta",
                     "retomar_propuesta":"propuesta_retomada"}
         confirmado=resultados.get((vigente or {}).get("operacion","aviso_resolucion"))
-        esperado={"ofrecer":"pregunta_preparada","revocar":"seguimiento_revocado","autorizar":"seguimiento_registrado",
+        cotizacion="cotizacionId" in datos
+        esperado={"ofrecer":"pregunta_preparada","revocar":"aviso_aprobacion_revocado" if cotizacion else "seguimiento_revocado",
+                  "autorizar":"aviso_aprobacion_autorizado" if cotizacion else "seguimiento_registrado",
                   "responder":confirmado if args.get("decision")=="confirmar" else "decision_declina_gestion"}[operacion]
         if payload.get("resultadoNegocio")!=esperado or (
             operacion=="responder" and (payload.get("decisionId")!=args["decisionId"] or not payload.get("mensajePreguntaId"))
-        ) or (operacion=="revocar" and payload.get("consultaId")!=args["consultaId"]):
+        ) or (operacion=="revocar" and not cotizacion and payload.get("consultaId")!=args["consultaId"]):
             return {"ok":False,"error":"registro_no_confirmado"}
         if esperado=="seguimiento_registrado":
             objetivo=vigente.get("consultaId") if vigente else args.get("consultaId")
@@ -793,6 +812,16 @@ class ComercialTools:
             self.decision_recibo="Quedó guardado tu permiso para avisarte por aquí cuando haya respuesta."
         elif esperado=="seguimiento_revocado":
             self.decision_recibo="De acuerdo, cancelé el permiso para ese aviso."
+        elif esperado in {"aviso_aprobacion_autorizado","aviso_aprobacion_revocado"}:
+            objetivo=vigente or datos
+            if payload.get("cotizacionId")!=objetivo.get("cotizacionId") or payload.get("version")!=objetivo.get("version"):
+                return {"ok":False,"error":"registro_no_confirmado"}
+            if self.actual and (self.actual.get("cotizacionId"),self.actual.get("version"))==(
+                payload["cotizacionId"],payload["version"],
+            ):
+                self.actual={**self.actual,"consentimiento":{"registrado":esperado=="aviso_aprobacion_autorizado"}}
+            self.decision_recibo=("Quedó guardado tu permiso para avisarte por aquí si se aprueba la cotización."
+                if esperado=="aviso_aprobacion_autorizado" else "Quedó retirado tu permiso para ese aviso de aprobación.")
         elif esperado=="pregunta_preparada":
             if not payload.get("decisionId"):
                 return {"ok":False,"error":"registro_no_confirmado"}
@@ -906,6 +935,8 @@ class ComercialTools:
             consulta = resultados[0]
             respuesta = consulta.get("respuesta")
             datos = {k:consulta.get(k) for k in ("proyecto","estado","tipo","estadoAviso")}
+            if isinstance(consulta.get("consulta"),str):
+                datos["consulta"]=consulta["consulta"]
             if consulta.get("seguimientoSolicitado") is True:
                 datos["seguimientoSolicitado"] = True
                 if isinstance(consulta.get("seguimientoVigente"),bool):
@@ -992,6 +1023,9 @@ class ComercialTools:
             self.operacion=name.removeprefix('comercial_')
             self.error_operacion=True
         if name == 'comercial_solicitar_aprobacion' and args.get('avisar') is True:
+            if self.aviso_aprobacion_contextual:
+                self.error_operacion=False
+                return {"ok":False,"error":"usar_decision_contextual"}
             referencia = (args['cotizacionId'], args['version'])
             if not self.cobros_generales and self.referencia_aviso and referencia != self.referencia_aviso:
                 cotizacion_id, version = self.referencia_aviso
@@ -1247,6 +1281,7 @@ class ComercialTools:
                     self.continuidad_propuestas = payload.get("continuidadPropuestas") is True
                     self.continuidad_consultas = payload.get("continuidadConsultas") is True
                     self.decisiones_contextuales = payload.get("decisionesContextuales") is True
+                    self.aviso_aprobacion_contextual = payload.get("avisoAprobacionContextual") is True
                     self.decisiones = payload.get("decisiones") or []
                     self.modalidades_comerciales = payload.get("modalidadesComerciales") is True
                 self.clip_disponible = payload.get('clipDisponible') is True

@@ -245,9 +245,14 @@ async def _document(ctx: AppContext, msg: InboundMessage) -> MediaPart:
                 " y pídele lo importante en texto.]"
             )
         )
+    cobertura = (
+        f" La extracción se limita a las primeras {PDF_MAX_PAGES} páginas y {PDF_MAX_CHARS:,} caracteres."
+        " Si faltan datos, solicita solo las páginas pertinentes."
+        if es_pdf else ""
+    )
     return MediaPart(
         text=(
-            f"[Documento '{filename}' del lead — contenido extraído]:"
+            f"[Documento '{filename}' del lead — contenido extraído.{cobertura}]:"
             f"{_caption_line(msg, 'el documento')}\n{text.strip()[:PDF_MAX_CHARS]}"
         ),
         contenido_extraido=True,

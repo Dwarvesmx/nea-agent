@@ -96,6 +96,16 @@ async def _tres_vacios(ctx, client):
         await despachar(client, ctx, text=texto, wamid=f"wamid.v{i}")
         await asyncio.sleep(0.35)
 
+async def test_despacho_comercial_no_silencia_un_hilo_cerrado_por_relleno(ctx, client, respx_mock, monkeypatch):
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED","true")
+    mock_crm_basics(respx_mock)
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial").respond(200,json={"productos":[],"cotizaciones":[]})
+    conv=await ctx.store.get_or_create_conversation(IDENTITY)
+    await ctx.store.update_conversation(conv.id,crm_conversation_id="cv_test1",stalled_at=utcnow())
+    await despachar(client,ctx,text="va",wamid="wamid.comercial-breve",esperar=True)
+    assert len(ctx.llm.calls)==1
+    assert (await ctx.store.get_or_create_conversation(IDENTITY)).stalled_at is None
+
 
 async def test_cierra_una_vez_y_despues_calla(ctx, client, respx_mock):
     routes = mock_crm_basics(respx_mock)

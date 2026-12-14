@@ -1,4 +1,23 @@
 {
+  "ac1": {
+    "mensajes": ["Sii, echame un grito por aki cuando quede. Y una duda: ¿puedo mandar mis fotos mientras tanto?"],
+    "contexto_decision": {
+      "pregunta": "¿Te escribimos por este WhatsApp si se aprueba la cotización del sitio?",
+      "oferta": true,
+      "aprobacion": true
+    },
+    "excepciones": 0
+  },
+  "ac2": {
+    "mensajes": ["Si se arma ya regreso yo; prefiero que por ahora no me manden mensajes. ¿Puedo ir juntando unas fotos?"],
+    "contexto_decision": {
+      "pregunta": "¿Te escribimos por este WhatsApp si se aprueba la cotización del sitio?",
+      "oferta": true,
+      "aprobacion": true,
+      "permiso": false
+    },
+    "excepciones": 0
+  },
   "dc1": {
     "mensajes": ["Sí, por favor. Muchas gracias."],
     "excepciones": 1,

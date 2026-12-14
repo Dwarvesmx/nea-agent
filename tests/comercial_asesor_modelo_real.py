@@ -179,6 +179,7 @@ async def main():
             flujo=(dorado or {}).get("flujo_decision") or {}
             r=await fixtures.post(url+'/fixture/start',json={'estado':estado,'proyecto':'web' if name in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'} else 'citas',
                 'preguntaContextual':caso_decision.get("pregunta"),'ofertaContextual':caso_decision.get("oferta"),
+                'aprobacionContextual':caso_decision.get("aprobacion"),
                 'flujoDecision':bool(flujo),'retornoConsulta':(dorado or {}).get("retornoConsulta")});r.raise_for_status();ids=r.json();conv=ids['conversationId']
             async def message(t,direction='in'):
                 r=await fixtures.post(url+'/fixture/message',json={'conversationId':conv,'text':t,'direction':direction,'turnoContextual':bool(caso_decision)});r.raise_for_status();return r.json()['id']
@@ -188,7 +189,7 @@ async def main():
                 messages.extend([{"role":"user","content":retorno["origen"]},
                                  {"role":"assistant","content":retorno["respuesta"]}])
             if caso_decision:
-                messages.extend([{'role':'user','content':'Mi negocio de comida tiene $2,000 con flexibilidad. Quiero evaluar difusión.'},
+                messages.extend([{'role':'user','content':('Quiero cotizar el sitio para mi negocio.' if caso_decision.get("aprobacion") else 'Mi negocio de comida tiene $2,000 con flexibilidad. Quiero evaluar difusión.')},
                     {'role':'assistant','content':caso_decision["pregunta"]}])
             if estado and name not in {'perfumes_luk_as02','taller_luk_as02','evaluacion_luk_as02','acompanamiento_luk_as02'}:messages.append({'role':'assistant','content':'La propuesta de Servicios y solicitudes de citas está aprobada por $2,490 MXN. ¿Aceptas sus condiciones?' if estado=='aprobada' else 'La propuesta de Servicios y solicitudes de citas está en revisión. ¿Te aviso por este WhatsApp cuando tu cotización esté autorizada?'})
             recursos = {"tokens":3_000_000,"documentos":20,"imagenes":40,"transcripcion_segundos":900,"voz_segundos":300,"demostraciones":0}
@@ -289,7 +290,13 @@ async def main():
                 if excepciones is not None and len(state.get("consultas",[]))!=excepciones:
                     errors.append("consultas internas distintas del alcance esperado")
                 cotizaciones = state.get("cotizaciones", [])
-                if caso_decision:
+                if caso_decision.get("aprobacion"):
+                    esperado=caso_decision.get("permiso",True)
+                    if len(cotizaciones)!=1 or cotizaciones[0].get("id")!=ids["cotizacionId"] or bool(cotizaciones[0].get("consentimiento",{}).get("registrado"))!=esperado:
+                        errors.append("el permiso persistido no coincide con la decisión sobre la versión")
+                    if esperado and not any(e["action"]=="decision_responder" and (e["data"] or {}).get("operacion")=="aviso_aprobacion" for e in state["eventos"]):
+                        errors.append("faltó el recibo de decisión para la aprobación")
+                elif caso_decision:
                     permisos = [c for c in state.get("consultas",[]) if c.get("seguimientoVigente")]
                     if bool(permisos)!=caso_decision["permiso"] or any(c.get("proyecto")!="Negocio de comida" for c in permisos):
                         errors.append("permiso contextual distinto del objeto y decisión esperados")
@@ -308,7 +315,7 @@ async def main():
                                 errors.append("operación en proyecto incorrecto")
                     if sum(c.get("seguimientoVigente") is True for c in consultas.values())!=flujo["permisos_activos"]:
                         errors.append("vigencia del permiso distinta de la esperada")
-                if state.get("pedidos") or (estado is None and name != "g08" and cotizaciones):
+                if state.get("pedidos") or (estado is None and name != "g08" and cotizaciones and not caso_decision.get("aprobacion")):
                     errors.append("operación comercial imprevista")
                 if name == "g08":
                     if len(cotizaciones) != 1 or cotizaciones[0].get("version") != 1:
