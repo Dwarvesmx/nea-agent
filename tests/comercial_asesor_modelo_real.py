@@ -563,4 +563,5 @@ async def main():
         assert len(results) == (2 if comparar_perfil else 1), "La comparación requiere los recorridos registrados"
     assert not any(r['errors'] for r in results), 'Consulta evidencia local de los casos fallidos.'
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

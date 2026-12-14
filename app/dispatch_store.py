@@ -20,12 +20,19 @@ class DispatchConflict(ValueError):
     """Mismo identificador durable con un sobre distinto."""
 
 
+class DispatchDeferred(Exception):
+    def __init__(self, until: datetime):
+        super().__init__("Reintento diferido")
+        self.until = until
+
+
 @dataclass
 class DispatchJob:
     payload: dict[str, Any]
     recovery: bool
     finish: Callable[[], Awaitable[None]]
     heartbeat: Callable[[], Awaitable[None]]
+    defer: Callable[[datetime], Awaitable[None]]
 
 
 class PgDispatchStore:
@@ -61,7 +68,7 @@ class PgDispatchStore:
                 try:
                     async with conn.transaction():
                         if await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM dispatch_inbox
-                          WHERE organization_id=$1 AND state='started' AND available_at>now())""", org):
+                          WHERE organization_id=$1 AND state='started' AND available_at>now() AND NOT (payload ? 'seguimiento'))""", org):
                             continue
                         row = await conn.fetchrow("""SELECT * FROM dispatch_inbox WHERE organization_id=$1
                           AND state<>'done' AND available_at<=now() ORDER BY created_at
@@ -86,7 +93,15 @@ class PgDispatchStore:
                         if result != "UPDATE 1":
                             raise RuntimeError("dispatch ownership lost")
 
-                    yield DispatchJob(json.loads(row["payload"]), row["state"] != "queued", finish, heartbeat)
+                    async def defer(until: datetime) -> None:
+                        result = await conn.execute("""UPDATE dispatch_inbox SET state='queued',owner=null,
+                          available_at=$4,updated_at=now()
+                          WHERE organization_id=$1 AND dispatch_id=$2 AND owner=$3 AND state='started'""",
+                          org, dispatch_id, owner, until)
+                        if result != "UPDATE 1":
+                            raise RuntimeError("dispatch ownership lost")
+
+                    yield DispatchJob(json.loads(row["payload"]), row["state"] != "queued", finish, heartbeat, defer)
                     return
                 finally:
                     if not conn.is_closed():
@@ -133,6 +148,10 @@ class MemoryDispatchStore:
                 async def heartbeat() -> None:
                     row["available_at"] = datetime.now(timezone.utc) + timedelta(minutes=3)
 
-                yield DispatchJob(row["payload"], recovery, finish, heartbeat)
+                async def defer(until: datetime) -> None:
+                    row["state"] = "queued"
+                    row["available_at"] = until
+
+                yield DispatchJob(row["payload"], recovery, finish, heartbeat, defer)
                 return
             yield None

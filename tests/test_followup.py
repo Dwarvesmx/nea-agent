@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import timedelta
 
 import httpx
+import pytest
 
-from app.followup import FollowupWorker
-from app.llm import LlmReply
+from app.followup import FollowupWorker, procesar_seguimiento
+from app.consumo import ConsumoBloqueado
+from app.llm import LlmExhausted, LlmReply
+from app.profile import ProfileProvider
 from app.state import utcnow
 from app.turn import conversation_lock
 from tests.conftest import (
@@ -15,7 +19,9 @@ from tests.conftest import (
     CRM_URL,
     IDENTITY,
     crm_context,
+    firmar,
     make_ctx,
+    vaciar_cola,
 )
 
 
@@ -135,3 +141,122 @@ async def test_followup_espera_el_turno_vivo_y_se_calla_si_el_lead_escribio(resp
 
     assert messages.call_count == 0  # ya hubo conversación: sin empujón
     await ctx.crm.aclose()
+
+async def test_seguimiento_comercial_genera_con_contexto_y_devuelve_resultado_a_vocero(ctx, client, respx_mock, monkeypatch):
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    ctx.profile = ProfileProvider(ctx.crm)
+    ctx.llm.replies = [LlmReply(content=json.dumps({"texto": "Podemos empezar por los pedidos del taller."}))]
+    params = {"conversationId": CRM_CONV_ID}
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial", params={**params, "seguimientoId": "seg_aislado"}).mock(
+        side_effect=[
+            httpx.Response(200, json={"activo": True, "cotizacionId": "q-1", "historial": [
+                {"direccion": "in", "texto": "Los pedidos atrasados son mi prioridad."},
+            ]}),
+            httpx.Response(200, json={"activo": False, "resultado": "seguimiento_encolado"}),
+        ],
+    )
+    respx_mock.get(f"{CRM_URL}/api/bot/context").mock(return_value=httpx.Response(200, json=crm_context()))
+    respx_mock.get(f"{CRM_URL}/api/bot/profile").mock(
+        return_value=httpx.Response(200, json={"profile": {"name": "Lukas", "instructions": "Somos ModoNext."}})
+    )
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial", params=params).mock(
+        return_value=httpx.Response(200, json={
+            "cotizaciones": [{"id": "q-1", "estado": "aprobada", "proyecto": "Taller"}],
+            "ecp": {"memoria": [
+                {"proyecto": "Taller", "valor": "Prefiere inversión única"},
+                {"proyecto": "Otro", "valor": "Dato ajeno"},
+            ]},
+        })
+    )
+    resultados = respx_mock.post(f"{CRM_URL}/api/bot/comercial").mock(side_effect=[
+        httpx.Response(200, json={"resultadoNegocio": "generacion_reservada"}),
+        httpx.Response(200, json={"resultadoNegocio": "seguimiento_encolado"}),
+    ])
+    directo = respx_mock.post(f"{CRM_URL}/api/bot/messages")
+    payload = {
+        "dispatchId": "seg_aislado", "conversation": {"id": CRM_CONV_ID}, "contact": {"identity": IDENTITY},
+        "seguimiento": {"cotizacionId": "q-1", "franja": 1, "vence": (utcnow() + timedelta(hours=1)).isoformat()},
+    }
+    payload.update({"messages": [], "organization": {"id": "org-sintetica"}})
+    cuerpo = json.dumps(payload).encode()
+    firma = {"x-vocero-signature": firmar(cuerpo, ctx.settings.dispatch_secret)}
+    for _ in range(2):
+        respuesta = await client.post("/vocero/dispatch", content=cuerpo, headers=firma)
+        assert respuesta.status_code == 200
+    await vaciar_cola(ctx)
+    await procesar_seguimiento(ctx, payload)
+    assert len(ctx.llm.calls) == 1
+    assert ctx.llm.calls[0]["tools"] is None
+    prompt = json.dumps(ctx.llm.calls[0]["messages"], ensure_ascii=False)
+    assert "Somos ModoNext." in prompt
+    assert "pedidos atrasados" in prompt
+    assert "Prefiere inversión única" in prompt
+    assert "Dato ajeno" not in prompt
+    assert not directo.called
+    assert resultados.call_count == 2
+    entrega = json.loads(resultados.calls.last.request.content)
+    assert entrega["action"] == "seguimiento_resultado"
+    assert entrega["texto"] == "Podemos empezar por los pedidos del taller."
+
+@pytest.mark.parametrize("transitorio", ["vocero", "modelo", "cuota"])
+async def test_seguimiento_de_prospecto_recupera_capacidad_sin_bloquear_la_cola(ctx, client, respx_mock, monkeypatch, transitorio):
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    ctx.profile=ProfileProvider(ctx.crm)
+    ctx.llm.replies=[LlmReply(content=json.dumps({"texto":"Podemos revisar cómo organizar tus entregas."}))]
+    if transitorio=="modelo":
+        ctx.llm.raise_exc=LlmExhausted("indisponible")
+    if transitorio=="cuota":
+        ctx.llm.raise_exc=ConsumoBloqueado("tokens:contacto", vence=utcnow()+timedelta(minutes=10))
+    plan={"activo":True,"gestionId":"decision-1","proyecto":"Distribución","etapa":"asesoramiento",
+          "historial":[{"direccion":"in","texto":"Me cuesta coordinar las entregas."}]}
+    control=respx_mock.get(f"{CRM_URL}/api/bot/comercial",
+                          params={"conversationId":CRM_CONV_ID,"seguimientoId":"seg-prospecto"})
+    control.mock(side_effect=[httpx.Response(503),httpx.Response(200,json=plan)] if transitorio=="vocero"
+                 else [httpx.Response(200,json=plan),httpx.Response(200,json=plan)])
+    respx_mock.get(f"{CRM_URL}/api/bot/context").mock(return_value=httpx.Response(200,json=crm_context()))
+    respx_mock.get(f"{CRM_URL}/api/bot/profile").mock(return_value=httpx.Response(200,json={
+        "profile":{"name":"Lukas","instructions":"Somos ModoNext."}}))
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial",params={"conversationId":CRM_CONV_ID}).mock(
+        return_value=httpx.Response(200,json={"cotizaciones":[]}))
+    respuestas=[httpx.Response(200,json={"resultadoNegocio":"generacion_reservada","intento":1})]
+    if transitorio!="vocero":
+        respuestas.append(httpx.Response(200,json={"resultadoNegocio":"generacion_reservada","intento":2}))
+    respuestas.append(httpx.Response(200,json={"resultadoNegocio":"seguimiento_encolado"}))
+    resultado=respx_mock.post(f"{CRM_URL}/api/bot/comercial").mock(side_effect=respuestas)
+    evento={"dispatchId":"seg-prospecto","conversation":{"id":CRM_CONV_ID},"contact":{"identity":IDENTITY},
+            "messages":[],"organization":{"id":"org-sintetica"}, "seguimiento":{
+                "gestionId":"decision-1","franja":1,"vence":(utcnow()+timedelta(hours=1)).isoformat()}}
+    cuerpo=json.dumps(evento).encode()
+    r=await client.post("/vocero/dispatch",content=cuerpo,
+                        headers={"x-vocero-signature":firmar(cuerpo,ctx.settings.dispatch_secret)})
+    assert r.status_code==200
+    await vaciar_cola(ctx)
+    trabajo=next(iter(ctx.store.dispatch_inbox.values()))
+    assert trabajo["state"]=="queued"
+    assert trabajo["available_at"]>utcnow()
+    if transitorio=="cuota":
+        assert trabajo["available_at"]==ctx.llm.raise_exc.vence
+    ctx.llm.raise_exc=None
+    trabajo["available_at"]=utcnow()-timedelta(seconds=1)
+    await vaciar_cola(ctx)
+    assert trabajo["state"]=="done"
+    assert json.loads(resultado.calls.last.request.content)["texto"]=="Podemos revisar cómo organizar tus entregas."
+    assert len(ctx.llm.calls)==(1 if transitorio=="vocero" else 2)
+
+
+async def test_piloto_sin_contacto_en_lista_no_infiere_ni_despacha(ctx, respx_mock, monkeypatch):
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial").mock(return_value=httpx.Response(200,json={
+        "activo":True,"soloPiloto":True,"gestionId":"decision-1"}))
+    resultado=respx_mock.post(f"{CRM_URL}/api/bot/comercial").mock(return_value=httpx.Response(200,json={
+        "resultadoNegocio":"seguimiento_omitido"}))
+    try:
+        await procesar_seguimiento(ctx, {
+            "dispatchId":"seg-piloto","conversation":{"id":CRM_CONV_ID},"contact":{"identity":IDENTITY},
+            "seguimiento":{"gestionId":"decision-1","franja":1,"vence":(utcnow()+timedelta(hours=1)).isoformat()},
+        })
+        assert not ctx.llm.calls
+        assert resultado.call_count==1
+        assert json.loads(resultado.calls.last.request.content)["omision"]=="contacto_fuera_del_alcance"
+    finally:
+        await ctx.crm.aclose()

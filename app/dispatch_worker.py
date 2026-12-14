@@ -4,10 +4,12 @@ from __future__ import annotations
 import os
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.crm import CrmError
 from app.demo_contract import has_demo_scope
+from app.dispatch_store import DispatchDeferred
 from app.multiorg import organizacion_del_despacho
 
 logger = logging.getLogger("nea.dispatch.worker")
@@ -32,6 +34,7 @@ async def drain_one(ctx: Any) -> bool:
             return False
 
         conversacion = job.payload.get("conversation") or {}
+        seguimiento = not has_demo_scope(job.payload) and isinstance(job.payload.get("seguimiento"), dict)
         comercial = (
             not getattr(ctx.settings, "cloud_mode", False) and conversacion.get("test") is not True
             and os.getenv("NEA_COMERCIAL_V1_ENABLED") == "true"
@@ -46,6 +49,10 @@ async def drain_one(ctx: Any) -> bool:
                 await handoff(ctx, job.payload)
 
         async def execute() -> None:
+            if seguimiento:
+                from app.followup import procesar_seguimiento
+                await procesar_seguimiento(ctx,job.payload)
+                return
             if has_demo_scope(job.payload):
                 if os.environ.get("DEMO_CONSUMER_ENABLED") != "true":
                     raise ValueError("demo_capability_unavailable")
@@ -75,7 +82,23 @@ async def drain_one(ctx: Any) -> bool:
                     if not task.done():
                         await job.heartbeat()
                 await task
+        except DispatchDeferred as exc:
+            if not seguimiento:
+                raise
+            await job.defer(exc.until)
+            return True
+        except CrmError:
+            if not seguimiento:
+                raise
+            await job.defer(datetime.now(timezone.utc)+timedelta(minutes=3))
+            return True
         except TimeoutError:
+            if seguimiento:
+                # Keep the durable claim recoverable. Vocero limits inference
+                # attempts and owns the idempotent result.
+                logger.warning("seguimiento agota tiempo dispatch_id=%s", job.payload.get("dispatchId"))
+                await job.defer(datetime.now(timezone.utc)+timedelta(minutes=3))
+                return True
             if not comercial:
                 raise
             task.cancel()

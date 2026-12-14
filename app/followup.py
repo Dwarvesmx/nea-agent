@@ -8,12 +8,15 @@ Ventana cerrada o IA pausada → se omite con log (v1 no maneja plantillas).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from app.crm import CrmConflict, CrmError
+from app.crm import CrmConflict, CrmError, es_caida
+from app.dispatch_store import DispatchDeferred
 from app.formato import a_whatsapp
 from app.llm import LlmExhausted
 from app.profile import resolve_profile
@@ -22,6 +25,8 @@ from app.state import AppContext, Conversation, utcnow
 from app.multiorg import ctx_de_organizacion
 from app.turn import conversation_lock
 from app.turn import _agent_tz
+from app.config import canonical_identity
+from app.consumo import Consumo, ConsumoBloqueado, consumo_actual
 
 logger = logging.getLogger("nea.followup")
 
@@ -41,7 +46,7 @@ class FollowupWorker:
                 logger.exception("followup: fallo en el barrido")
 
     async def tick(self, now: datetime | None = None) -> None:
-        if self._ctx.settings.cloud_mode:
+        if self._ctx.settings.cloud_mode or os.getenv("NEA_COMERCIAL_V1_ENABLED") == "true":
             return  # Cloud coordination is opt-in and durable in the CRM, never a second sender.
         now = now or utcnow()
         for conv in await self._ctx.store.due_followups(now):
@@ -191,3 +196,130 @@ class FollowupWorker:
                 return
         await ctx.store.add_message(conv.id, "assistant", text)
         logger.info("followup %s: empujón único enviado", conv.wa_identity)
+
+
+async def procesar_seguimiento(ctx:AppContext, payload:dict[str,Any]) -> None:
+    """Genera una propuesta de texto. Solo Vocero decide si puede encolarla."""
+    if ctx.settings.cloud_mode or ctx.settings.multi_org or os.getenv("NEA_COMERCIAL_V1_ENABLED")!="true":
+        return
+    hilo=payload["conversation"]["id"]
+    identidad=payload["contact"]["identity"]
+    tarea=payload["dispatchId"]
+    contexto=payload["seguimiento"]
+    crm=ctx.crm
+    registrar=getattr(crm,"registrar",None)
+    if callable(registrar):
+        registrar(identidad,hilo)
+
+    async def comando(action:str, **datos):
+        response=await crm._request("POST","/api/bot/comercial",json={
+            "action":action,"requestKey":tarea,"conversationId":hilo,"dispatchId":tarea,**datos,
+        })
+        if es_caida(response.status_code):
+            raise CrmError("Vocero no confirmó el estado del seguimiento")
+        return response.json() if response.status_code==200 else {}
+
+    permitidos = ctx.settings.allowed_identities
+    if permitidos and canonical_identity(identidad) not in permitidos:
+        await comando("seguimiento_resultado", omision="contacto_fuera_del_alcance")
+        return
+    vence = datetime.fromisoformat(contexto["vence"].replace("Z","+00:00"))
+    if vence<=datetime.now(timezone.utc):
+        await comando("seguimiento_resultado",omision="ventana_vencida")
+        return
+    permisos=await crm._request("GET","/api/bot/comercial",params={"conversationId":hilo,"seguimientoId":tarea})
+    if es_caida(permisos.status_code):
+        raise CrmError("Vocero no pudo comprobar el seguimiento")
+    if permisos.status_code!=200:
+        return
+    control=permisos.json()
+    if control.get("soloPiloto") is True and canonical_identity(identidad) not in ctx.settings.tester_identities:
+        await comando("seguimiento_resultado", omision="contacto_fuera_del_alcance")
+        return
+    referencia = "gestionId" if contexto.get("gestionId") else "cotizacionId"
+    if not control.get("activo") or control.get(referencia)!=contexto.get(referencia):
+        if not control.get("resultado"):
+            await comando("seguimiento_resultado",omision="contexto_no_disponible")
+        return
+    contacto=await crm.get_context(identidad)
+    if not contacto or (contacto.get("conversation") or {}).get("id")!=hilo:
+        await comando("seguimiento_resultado",omision="contexto_no_disponible")
+        return
+    datos=await crm._request("GET","/api/bot/comercial",params={"conversationId":hilo})
+    if es_caida(datos.status_code):
+        raise CrmError("Vocero no pudo entregar el contexto comercial")
+    if datos.status_code!=200:
+        await comando("seguimiento_resultado",omision="contexto_no_disponible")
+        return
+    comercial=datos.json()
+    propuesta=next((q for q in comercial.get("cotizaciones",[]) if q.get("id")==control.get("cotizacionId")),None)
+    if referencia=="cotizacionId" and (not propuesta or propuesta.get("estado")!="aprobada"):
+        await comando("seguimiento_resultado",omision="contexto_no_disponible")
+        return
+    perfil = await resolve_profile(ctx)
+    if not perfil.has_knowledge:
+        await comando("seguimiento_resultado", omision="perfil_no_disponible")
+        return
+    reserva = await comando("seguimiento_reservar")
+    if reserva.get("resultadoNegocio") != "generacion_reservada":
+        await comando("seguimiento_resultado", omision="modelo_no_disponible")
+        return
+    objetivo_reservado=reserva.get("objetivo")
+    if isinstance(objetivo_reservado,dict) and any(
+        objetivo_reservado.get(campo)!=control.get(campo)
+        for campo in ("cotizacionId","gestionId","etapa","version")
+    ):
+        await comando("seguimiento_resultado",omision="etapa_modificada")
+        return
+    proyecto=control.get("proyecto") or (propuesta or {}).get("proyecto")
+    memoria=[d for d in (comercial.get("ecp") or {}).get("memoria",[])
+             if proyecto and d.get("proyecto")==proyecto]
+    conv=Conversation(id=0,wa_identity=identidad,greeted=True)
+    prompt=build_system_prompt(profile=perfil,context=contacto,conv=conv,offered=[],
+                               tz=zona_del_negocio(contacto,_agent_tz(ctx.settings)),comercial=True)
+    mensajes=[{"role":"system","content":prompt}]
+    mensajes.extend({"role":"user" if m["direccion"]=="in" else "assistant","content":m["texto"]}
+                    for m in control.get("historial",[]) if m.get("texto"))
+    mensajes.append({"role":"system","content":(
+        "Valora si es útil continuar esta gestión autorizada. El mensaje debe facilitar un paso concreto sin repetir asesoría "
+        "ni presionar. Si es el último seguimiento, deja abierta la conversación. Respeta pausas y compromisos de contacto. "
+        "No uses herramientas, enlaces de cobro, promociones ni afirmaciones de operaciones. "
+        "En asesoramiento, facilita avanzar o concretar la necesidad. Si falta información, explica cómo aportarla. "
+        "En asistencia contractual o de pago, ofrece ayuda sin exigir un pago ni afirmar adeudos o contrataciones. "
+        "No inventes precios ni avances. Considera el resultado de la franja anterior antes de redactar otra. "
+        "Responde solo JSON con un campo texto; usa texto vacío si no aporta valor. "
+        "Hechos verificados del proyecto: "+json.dumps({
+            "proyecto":proyecto,"etapa":control.get("etapa","propuesta"),"franja":contexto["franja"],
+            "memoria":memoria,"seguimientoAnterior":control.get("anterior"),
+        },ensure_ascii=False))})
+    token=consumo_actual.set(Consumo.del_turno(ctx,canonical_identity(identidad),hilo))
+    try:
+        respuesta=await ctx.llm.complete(mensajes,tools=None)
+        cuerpo=json.loads(respuesta.content or "")
+        texto=cuerpo.get("texto") if isinstance(cuerpo,dict) else None
+    except ConsumoBloqueado as exc:
+        if reserva.get("intento")==1 and exc.vence and datetime.now(timezone.utc)<exc.vence<vence:
+            raise DispatchDeferred(exc.vence) from exc
+        await comando("seguimiento_resultado",omision="cuota_agotada")
+        return
+    except LlmExhausted as exc:
+        reintento=datetime.now(timezone.utc)+timedelta(minutes=3)
+        if reserva.get("intento")==1 and reintento<vence:
+            raise DispatchDeferred(reintento) from exc
+        await comando("seguimiento_resultado",omision="modelo_no_disponible")
+        return
+    except ValueError:
+        await comando("seguimiento_resultado",omision="modelo_no_disponible")
+        return
+    finally:
+        consumo_actual.reset(token)
+    if isinstance(texto,str) and texto.strip() and len(texto.encode("utf-16-le"))//2<=4096:
+        contenido = a_whatsapp(texto.strip())
+        try:
+            await comando("seguimiento_resultado", texto=contenido)
+        except CrmError:
+            # A response may have been lost after commit. Repeat the same
+            # idempotent result once, keeping the already generated text.
+            await comando("seguimiento_resultado", texto=contenido)
+    else:
+        await comando("seguimiento_resultado",omision="sin_valor_para_cliente")

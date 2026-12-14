@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
@@ -19,7 +20,9 @@ logger = logging.getLogger(__name__)
 
 
 class ConsumoBloqueado(RuntimeError):
-    pass
+    def __init__(self, motivo: str, *, vence: datetime | None = None):
+        super().__init__(motivo)
+        self.vence = vence
 
 
 @dataclass(frozen=True)
@@ -124,7 +127,7 @@ class Consumo:
         if bloqueo:
             ambito, unidad, acumulado, solicitud, vence = bloqueo
             logger.info("cuota_bloqueada recurso=%s ambito=%s unidad=%s acumulado=%s reserva=%s motivo=%s recuperacion_estimada=%s", recurso, ambito, unidad, acumulado, solicitud, "limite_ventana", vence.isoformat() if vence else "indeterminada")
-            raise ConsumoBloqueado(f"{recurso}:{motivo}")
+            raise ConsumoBloqueado(f"{recurso}:{motivo}", vence=vence)
         return operacion
 
     async def medir_sintesis(self, recurso: str, unidades: int) -> None:

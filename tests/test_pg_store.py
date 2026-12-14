@@ -593,6 +593,32 @@ async def test_dispatch_queued_survives_new_store_instance(store):
         await replacement.aclose()
 
 
+async def test_dispatch_queued_survives_new_store_instance_after_defer(store):
+    from tests.test_dispatch_durable import payload
+
+    seguimiento = payload()
+    seguimiento.update(dispatchId="seg-1", messages=[], seguimiento={"gestionId": "decision-1"})
+    await store.enqueue_dispatch("org_a", seguimiento)
+    async with store.claim_dispatch() as tomado:
+        assert tomado and tomado.payload["dispatchId"] == "seg-1"
+        await tomado.defer(await _ahora(store) + timedelta(minutes=10))
+    await store.enqueue_dispatch("org_a", payload())
+    reemplazo = PgStore(store._dsn)
+    await reemplazo.connect()
+    try:
+        async with reemplazo.claim_dispatch() as ordinario:
+            assert ordinario and ordinario.payload["dispatchId"] == "dsp_durable"
+            await ordinario.finish()
+        async with reemplazo.claim_dispatch() as ninguno:
+            assert ninguno is None
+        await store.pool.execute("update dispatch_inbox set available_at=now() where dispatch_id='seg-1'")
+        async with reemplazo.claim_dispatch() as recuperado:
+            assert recuperado and recuperado.payload == seguimiento
+            await recuperado.finish()
+    finally:
+        await reemplazo.aclose()
+
+
 # ───────────────────────────────────────────────────────────────── olvido ───
 
 

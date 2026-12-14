@@ -703,3 +703,29 @@ async def test_http_200_anterior_no_acredita_nueva_cotizacion(respx_mock):
     assert b"cotizacionId" not in post.calls[0].request.content
     assert runtime.cotizacion_preparada is None
     await crm.aclose()
+
+async def test_confirmar_seguimiento_distingue_permiso_y_programacion(respx_mock):
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    texto = "Sí, escríbeme por aquí."
+    try:
+        for cantidad in (0, 2):
+            respx_mock.post("http://crm.test/api/bot/comercial").respond(200, json={
+                "resultadoNegocio": "gestion_seguimiento_autorizado", "decisionId": "gestion",
+                "gestionId": "gestion", "mensajePreguntaId": "salida", "cantidad": cantidad,
+            })
+            runtime = ComercialTools(crm, "hilo", "despacho", "entrante", enabled=True,
+                inbound_text=texto, fragmentos=(("entrante", texto),))
+            runtime.decisiones_contextuales = True
+            runtime.decisiones = [{"decisionId":"gestion","proyecto":"Taller","operacion":"seguimiento_gestion"}]
+            resultado = await runtime.execute("comercial_decision", {
+                "operacion":"responder","decisionId":"gestion","decision":"confirmar","evidencia":texto,
+            }, "llamada")
+            assert resultado["ok"]
+            assert resultado["data"].get("programacion") == (
+                {"estado":"programada","seguimientos":2} if cantidad else None
+            )
+            assert runtime.permisos_seguimiento == [{"gestionId":"gestion","proyecto":"Taller"}]
+    finally:
+        await crm.aclose()

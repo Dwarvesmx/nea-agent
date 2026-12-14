@@ -23,6 +23,7 @@ import hmac
 import json
 import logging
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -168,14 +169,21 @@ async def recibir(request: Request) -> Any:
         return await _recibir_olvido(ctx, payload)
 
     try:
+        seguimiento=payload.get("seguimiento")
+        valid_followup = (
+            isinstance(seguimiento,dict) and not has_demo_scope(payload) and payload.get("messages")==[]
+            and (_texto(seguimiento.get("gestionId")) or _texto(seguimiento.get("cotizacionId"))) and type(seguimiento.get("franja")) is int
+            and seguimiento["franja"] in (1,2) and isinstance(seguimiento.get("vence"),str)
+            and datetime.fromisoformat(seguimiento["vence"].replace("Z","+00:00")).tzinfo is not None
+        )
         valid = (isinstance(payload.get("dispatchId"), str) and 0 < len(payload["dispatchId"]) <= 128
             and isinstance(payload.get("conversation"), dict) and isinstance(payload["conversation"].get("id"), str)
             and 0 < len(payload["conversation"]["id"]) <= 128
             and isinstance(payload.get("contact"), dict) and isinstance(payload["contact"].get("identity"), str)
-            and isinstance(payload.get("messages"), list) and 0 < len(payload["messages"]) <= 100
+            and isinstance(payload.get("messages"), list) and len(payload["messages"]) <= 100
+            and (valid_followup if "seguimiento" in payload else bool(payload["messages"]))
             and isinstance(payload.get("organization", {}), dict))
         if payload.get("expiresAt"):
-            from datetime import datetime
             expiry = datetime.fromisoformat(payload["expiresAt"].replace("Z", "+00:00"))
             valid = valid and expiry.tzinfo is not None
     except (ValueError, TypeError, AttributeError):
@@ -183,6 +191,8 @@ async def recibir(request: Request) -> Any:
     org = organizacion_del_despacho(payload) if valid else None
     if not valid or (ctx.settings.multi_org and org is None):
         return JSONResponse({"error": "despacho inválido"}, status_code=422)
+    if valid_followup and (ctx.settings.cloud_mode or ctx.settings.multi_org or os.getenv("NEA_COMERCIAL_V1_ENABLED") != "true"):
+        return JSONResponse({"error": "seguimiento_no_disponible"}, status_code=503)
     try:
         await ctx.store.enqueue_dispatch(org[0] if org else ctx.settings.crm_organization, payload)
     except DispatchConflict:

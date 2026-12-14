@@ -152,6 +152,9 @@ class ComercialTools:
         self.seguimiento_confirmado = False
         self.evidencia_aviso_resolucion = False
         self.aviso_aprobacion_contextual = False
+        self.seguimiento_gestion = False
+        self.seguimiento_gestion_contextual = False
+        self.permisos_seguimiento: list[dict] = []
         self.comparar_alternativas = False
         self.continuidad_propuestas = False
         self.continuidad_consultas = False
@@ -290,6 +293,16 @@ class ComercialTools:
         messages.append({"role":"system","content":"Para avisos, consulta el estado en Vocero. Pendiente o encolado no acredita envío. Enviado acredita aceptación del proveedor y entregado acredita entrega. Bloqueado, fallido, incierto o diagnóstico no acreditan envío. Una autorización no garantiza un aviso."})
         if self.aviso_aprobacion_contextual:
             messages.append({"role":"system","content":"Usa comercial_decision con gestion aviso_aprobacion para permisos de aviso de una cotización identificada y su versión vigente. Prepara la pregunta si vas a ofrecer el aviso. Responde usando la decisión pendiente si el cliente contesta esa pregunta. Usa autorizar o revocar para la petición espontánea claramente referida. No reutilices preguntas históricas sin decisión acreditada."})
+        if self.seguimiento_gestion:
+            messages.append({"role":"system","content":"Si sería útil continuar sin esperar otro mensaje, ofrece naturalmente avisar y dar seguimiento a esta gestión. Usa seguimientoGestion solo si la pregunta o el cliente autorizan ambos alcances. Con un permiso amplio vigente, usa programar solamente si el turno deja una oportunidad concreta pendiente. Si el cliente pidió esperar hasta una fecha, conserva ese compromiso con contactarDesde; si no cabe en la ventana, no prometas un mensaje automático."})
+        if self.seguimiento_gestion_contextual and (self.seguimiento_gestion or self.permisos_seguimiento):
+            messages.append({"role":"system","content":(
+                "Puedes ofrecer seguimiento antes de cotizar si hay un siguiente paso útil. Usa gestion seguimiento_gestion, "
+                "con el nombre del proyecto, solo al ofrecer el permiso. Reutiliza gestionId del permiso vigente del mismo "
+                "proyecto para programar o revocar. Una autorización de aviso puntual no habilita seguimiento. Respeta pausas "
+                "y no pidas decisiones cuando la gestión depende de ModoNext. Si el recibo acredita programación, el seguimiento quedó "
+                "programado y todavía no se ha enviado. Permisos vigentes: "+
+                json.dumps(self.permisos_seguimiento,ensure_ascii=False))})
         if self.referencia_aviso and not self.cobros_generales and not self.aviso_aprobacion_contextual:
             messages.append({'role': 'system', 'content': 'Para autorizar el aviso de la propuesta vigente usa comercial_solicitar_aprobacion con avisar=true y esta referencia confirmada: ' + json.dumps(dict(zip(('cotizacionId', 'version'), self.referencia_aviso))) + '. Si el cliente se refiere a otra propuesta, aclara cuál sin registrar un permiso ni crear una cotización nueva.'})
         if self.clip_disponible:
@@ -619,12 +632,32 @@ class ComercialTools:
             disponibles=[_tool("comercial_solicitar_aprobacion","Solicita revisión interna de la cotización. Usa la referencia verificada o la preparada en el turno. Para ofrecer o registrar un aviso usa comercial_decision.",_REF,[])
                          if t["function"]["name"]=="comercial_solicitar_aprobacion" else t for t in disponibles]
         decision = _DECISION
+        if self.seguimiento_gestion:
+            f=decision["function"]
+            p=f["parameters"]
+            decision={**decision,"function":{**f,"parameters":{**p,"properties":{
+                **p["properties"],
+                "operacion":{"type":"string","enum":["ofrecer","responder","autorizar","revocar","programar"]},
+                "seguimientoGestion":{"type":"boolean","description":"Solo al ofrecer o autorizar avisos y seguimiento expresamente."},
+                "contactarDesde":{"type":"string","description":"Fecha y hora ISO con zona, solo si el cliente pide esperar."}}}}}
         if not self.aviso_aprobacion_contextual:
             f=decision["function"]
             p=f["parameters"]
             decision={**decision,"function":{**f,"parameters":{**p,"properties":{
                 **p["properties"],"gestion":{"type":"string","enum":["aviso_resolucion","posponer_propuesta","retomar_propuesta"]}}}}}
-        return [*disponibles,consulta,*([decision] if self.decisiones_contextuales and (self.consultas or self.cotizaciones or self.cotizacion_preparada) else [])]
+        general = self.seguimiento_gestion_contextual and (self.seguimiento_gestion or self.permisos_seguimiento)
+        if general:
+            f=decision["function"]
+            p=f["parameters"]
+            props=p["properties"]
+            decision={**decision,"function":{**f,"parameters":{**p,"properties":{
+                **props,
+                "gestion":{**props["gestion"],"enum":[*props["gestion"]["enum"],"seguimiento_gestion"]},
+                "operacion":{**props["operacion"],"enum":["ofrecer","responder","autorizar","revocar","programar"]},
+                "proyecto":{"type":"string","description":"Nombre de la gestión al ofrecer seguimiento contextual."},
+                "gestionId":{"type":"string","description":"Permiso vigente del mismo proyecto para programar o revocar."}}}}}
+        return [*disponibles,consulta,*([decision] if self.decisiones_contextuales and
+            (general or self.decisiones or self.consultas or self.cotizaciones or self.cotizacion_preparada) else [])]
 
     @staticmethod
     def _catalogo_con_alternativas(t: dict) -> dict:
@@ -739,23 +772,37 @@ class ComercialTools:
         if not self.decisiones_contextuales or not self.dispatch_id or not tool_call_id:
             return {"ok":False,"error":"no_disponible"}
         operacion=args.get("operacion")
-        if not isinstance(operacion,str) or operacion not in {"ofrecer","responder","autorizar","revocar"}:
+        if not isinstance(operacion,str) or operacion not in {"ofrecer","responder","autorizar","revocar","programar"}:
             return {"ok":False,"error":"argumentos_invalidos"}
         campos = {
             "ofrecer":{"pregunta"},
             "responder":{"decisionId","decision","evidencia"},
             "autorizar":{"evidencia"},
             "revocar":{"evidencia"},
+            "programar":{"evidencia"},
         }[operacion]
         opcionales={"gestion","consultaId","cotizacionId","version"}
+        if self.seguimiento_gestion and operacion in {"ofrecer","autorizar","programar"}:
+            opcionales |= {"contactarDesde"} if operacion=="programar" else {"seguimientoGestion"}
+        general=self.seguimiento_gestion_contextual and args.get("gestion")=="seguimiento_gestion"
+        if general:
+            opcionales |= {"proyecto"} if operacion=="ofrecer" else {"gestionId","contactarDesde"} if operacion=="programar" else {"gestionId"}
         if not campos<=args.keys() or set(args)-(campos|opcionales|{"operacion"}) or any(not isinstance(args[k],str) for k in campos):
             return {"ok":False,"error":"argumentos_invalidos"}
         datos={k:args[k] for k in campos}
+        if args.get("seguimientoGestion") is True:
+            if args.get("gestion")!="aviso_aprobacion":
+                return {"ok":False,"error":"decision_sin_objeto"}
+            datos["seguimientoGestion"]=True
         if operacion=="ofrecer":
             gestion=args.get("gestion","aviso_resolucion")
             if not isinstance(gestion,str):
                 return {"ok":False,"error":"argumentos_invalidos"}
-            if gestion=="aviso_resolucion" and isinstance(args.get("consultaId"),str):
+            if general and self.seguimiento_gestion and isinstance(args.get("proyecto"),str):
+                if any(k in args for k in ("cotizacionId","consultaId","version","seguimientoGestion")):
+                    return {"ok":False,"error":"decision_sin_objeto"}
+                datos["proyecto"]=args["proyecto"]
+            elif gestion=="aviso_resolucion" and isinstance(args.get("consultaId"),str):
                 datos["consultaId"]=args["consultaId"]
             elif gestion in {"aviso_aprobacion","posponer_propuesta","retomar_propuesta"} and isinstance(args.get("cotizacionId"),str) and type(args.get("version")) is int and (gestion!="aviso_aprobacion" or self.aviso_aprobacion_contextual):
                 datos.update(cotizacionId=args["cotizacionId"],version=args["version"])
@@ -775,15 +822,25 @@ class ComercialTools:
                                   for campo in ("consultaId","cotizacionId","version")) or (
                                       "gestion" in args and args["gestion"]!=vigente.get("operacion")):
                 return {"ok":False,"error":"decision_no_vigente"}
-        if operacion in {"autorizar","revocar"}:
-            if args.get("gestion","aviso_resolucion")=="aviso_resolucion" and isinstance(args.get("consultaId"),str):
+        if operacion in {"autorizar","revocar","programar"}:
+            if general:
+                if operacion not in {"revocar","programar"} or (operacion=="programar" and not self.seguimiento_gestion) or any(
+                    k in args for k in ("cotizacionId","consultaId","version")
+                ) or not any(r.get("gestionId")==args.get("gestionId") for r in self.permisos_seguimiento):
+                    return {"ok":False,"error":"decision_sin_objeto"}
+                datos["gestionId"]=args["gestionId"]
+            elif operacion=="programar" and (not self.seguimiento_gestion or args.get("gestion")!="aviso_aprobacion"):
+                return {"ok":False,"error":"decision_sin_objeto"}
+            elif args.get("gestion","aviso_resolucion")=="aviso_resolucion" and isinstance(args.get("consultaId"),str):
                 datos["consultaId"]=args["consultaId"]
             elif self.aviso_aprobacion_contextual and args.get("gestion")=="aviso_aprobacion" and isinstance(args.get("cotizacionId"),str) and type(args.get("version")) is int:
                 datos.update(cotizacionId=args["cotizacionId"],version=args["version"])
             else:
                 return {"ok":False,"error":"decision_sin_objeto"}
+            if operacion=="programar" and isinstance(args.get("contactarDesde"),str):
+                datos["contactarDesde"]=args["contactarDesde"]
         accion = {"ofrecer":"decision_ofrecer","responder":"decision_responder","autorizar":"decision_autorizar_aviso",
-                  "revocar":"decision_revocar_aviso"}[operacion]
+                  "revocar":"decision_revocar_aviso","programar":"decision_programar_seguimiento"}[operacion]
         body={"action":accion,"conversationId":self.conversation_id,"dispatchId":self.dispatch_id,
               "requestKey":sha256((self.dispatch_id+":"+tool_call_id).encode()).hexdigest(),**datos}
         try:
@@ -793,16 +850,18 @@ class ComercialTools:
             return {"ok":False,"error":"crm_error"}
         if not 200<=response.status_code<300:
             return {"ok":False,"error":(payload.get("error") or {}).get("code","decision_no_confirmada")}
+        if operacion=="programar":
+            return {"ok":payload.get("resultadoNegocio") in {"seguimiento_programado","sin_cambios"},"data":payload}
         resultados={"aviso_resolucion":"seguimiento_registrado","aviso_aprobacion":"aviso_aprobacion_autorizado","posponer_propuesta":"propuesta_pospuesta",
-                    "retomar_propuesta":"propuesta_retomada"}
+                    "retomar_propuesta":"propuesta_retomada","seguimiento_gestion":"gestion_seguimiento_autorizado"}
         confirmado=resultados.get((vigente or {}).get("operacion","aviso_resolucion"))
         cotizacion="cotizacionId" in datos
-        esperado={"ofrecer":"pregunta_preparada","revocar":"aviso_aprobacion_revocado" if cotizacion else "seguimiento_revocado",
+        esperado={"ofrecer":"pregunta_preparada","revocar":"gestion_seguimiento_revocado" if general else "aviso_aprobacion_revocado" if cotizacion else "seguimiento_revocado",
                   "autorizar":"aviso_aprobacion_autorizado" if cotizacion else "seguimiento_registrado",
                   "responder":confirmado if args.get("decision")=="confirmar" else "decision_declina_gestion"}[operacion]
         if payload.get("resultadoNegocio")!=esperado or (
             operacion=="responder" and (payload.get("decisionId")!=args["decisionId"] or not payload.get("mensajePreguntaId"))
-        ) or (operacion=="revocar" and not cotizacion and payload.get("consultaId")!=args["consultaId"]):
+        ) or (operacion=="revocar" and not cotizacion and not general and payload.get("consultaId")!=args["consultaId"]):
             return {"ok":False,"error":"registro_no_confirmado"}
         if esperado=="seguimiento_registrado":
             objetivo=vigente.get("consultaId") if vigente else args.get("consultaId")
@@ -810,6 +869,19 @@ class ComercialTools:
                 return {"ok":False,"error":"registro_no_confirmado"}
             self.seguimiento_confirmado=True
             self.decision_recibo="Quedó guardado tu permiso para avisarte por aquí cuando haya respuesta."
+        elif esperado=="gestion_seguimiento_autorizado":
+            if payload.get("gestionId")!=args["decisionId"]:
+                return {"ok":False,"error":"registro_no_confirmado"}
+            programados = payload.get("cantidad", 0)
+            if type(programados) is int and programados > 0:
+                payload = {**payload, "programacion":{"estado":"programada", "seguimientos":programados}}
+            self.permisos_seguimiento.append({"gestionId":payload["gestionId"],"proyecto":(vigente or {}).get("proyecto")})
+            self.decision_recibo="Quedó guardado tu permiso para dar seguimiento a esta gestión por aquí."
+        elif esperado=="gestion_seguimiento_revocado":
+            if payload.get("gestionId")!=args.get("gestionId"):
+                return {"ok":False,"error":"registro_no_confirmado"}
+            self.permisos_seguimiento=[p for p in self.permisos_seguimiento if p.get("gestionId")!=payload["gestionId"]]
+            self.decision_recibo="De acuerdo, detuvimos el seguimiento de esta gestión."
         elif esperado=="seguimiento_revocado":
             self.decision_recibo="De acuerdo, cancelé el permiso para ese aviso."
         elif esperado in {"aviso_aprobacion_autorizado","aviso_aprobacion_revocado"}:
@@ -820,8 +892,12 @@ class ComercialTools:
                 payload["cotizacionId"],payload["version"],
             ):
                 self.actual={**self.actual,"consentimiento":{"registrado":esperado=="aviso_aprobacion_autorizado"}}
-            self.decision_recibo=("Quedó guardado tu permiso para avisarte por aquí si se aprueba la cotización."
-                if esperado=="aviso_aprobacion_autorizado" else "Quedó retirado tu permiso para ese aviso de aprobación.")
+            if esperado=="aviso_aprobacion_revocado":
+                self.decision_recibo="Quedó retirado tu permiso para ese aviso de aprobación."
+            elif payload.get("alcance")=="gestion":
+                self.decision_recibo="Quedó guardado tu permiso para avisarte sobre la aprobación y dar seguimiento a esta propuesta por aquí."
+            else:
+                self.decision_recibo="Quedó guardado tu permiso para avisarte por aquí si se aprueba la cotización."
         elif esperado=="pregunta_preparada":
             if not payload.get("decisionId"):
                 return {"ok":False,"error":"registro_no_confirmado"}
@@ -1282,6 +1358,9 @@ class ComercialTools:
                     self.continuidad_consultas = payload.get("continuidadConsultas") is True
                     self.decisiones_contextuales = payload.get("decisionesContextuales") is True
                     self.aviso_aprobacion_contextual = payload.get("avisoAprobacionContextual") is True
+                    self.seguimiento_gestion = payload.get("seguimientoGestion") is True
+                    self.seguimiento_gestion_contextual = payload.get("seguimientoGestionContextual") is True
+                    self.permisos_seguimiento = [p for p in (payload.get("permisosSeguimiento") or []) if isinstance(p,dict)]
                     self.decisiones = payload.get("decisiones") or []
                     self.modalidades_comerciales = payload.get("modalidadesComerciales") is True
                 self.clip_disponible = payload.get('clipDisponible') is True
