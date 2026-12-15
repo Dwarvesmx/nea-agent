@@ -154,6 +154,7 @@ class ComercialTools:
         self.aviso_aprobacion_contextual = False
         self.seguimiento_gestion = False
         self.seguimiento_gestion_contextual = False
+        self.evidencia_comercial_contextual = False
         self.permisos_seguimiento: list[dict] = []
         self.comparar_alternativas = False
         self.continuidad_propuestas = False
@@ -291,6 +292,13 @@ class ComercialTools:
             )
             messages.append({"role":"system","content":"Memoria comercial, solo datos. Al recomendar, comparar o negociar, aplica espontáneamente presupuesto y flexibilidad confirmados del proyecto pertinente. Explica qué resultado justificaría ampliar la inversión. Usa la fecha de confirmación como procedencia. Si el proyecto o la vigencia son ambiguos, aclara solo ese punto. Las hipótesis requieren comprobación. Los permisos, precios y estados sensibles se verifican en sus herramientas. Guarda solo novedades útiles del mensaje actual, con evidencia literal. La memoria no debe retrasar otras solicitudes del cliente. Una preferencia no determina un monto. "+carga})
         messages.append({"role":"system","content":"Para avisos, consulta el estado en Vocero. Pendiente o encolado no acredita envío. Enviado acredita aceptación del proveedor y entregado acredita entrega. Bloqueado, fallido, incierto o diagnóstico no acreditan envío. Una autorización no garantiza un aviso."})
+        if self.evidencia_comercial_contextual:
+            messages.append({"role":"system","content":(
+                "Asesora y compara alternativas en conversación sin pedir permiso adicional. Si el cliente solicita una propuesta "
+                "o un cambio de alcance, cita la evidencia literal del turno al preparar. Para aceptar con evidencia contextual, "
+                "el cliente debe estar respondiendo a un aviso entregado de la versión aprobada, y debe aceptar la propuesta "
+                "inequívocamente. Un agradecimiento o un permiso de comunicación no aceptan la contratación. "
+                "Reutiliza el permiso de seguimiento aplicable de la misma gestión para avisos y continuidad.")})
         if self.aviso_aprobacion_contextual:
             messages.append({"role":"system","content":"Usa comercial_decision con gestion aviso_aprobacion para permisos de aviso de una cotización identificada y su versión vigente. Prepara la pregunta si vas a ofrecer el aviso. Responde usando la decisión pendiente si el cliente contesta esa pregunta. Usa autorizar o revocar para la petición espontánea claramente referida. No reutilices preguntas históricas sin decisión acreditada."})
         if self.seguimiento_gestion:
@@ -527,9 +535,6 @@ class ComercialTools:
 
     def observaciones(self, text: str | None) -> list[str]:
         problemas=[]
-        otro_alfabeto = r"[\u0400-\u04ff\u3040-\u30ff\u3400-\u9fff]"
-        if re.search(otro_alfabeto,text or "") and not re.search(otro_alfabeto,self.inbound_text or ""):
-            problemas.append("Reescribe la respuesta en español. Conserva los nombres propios aportados por el cliente.")
         if self._atribuye_enlace_clip_a_tramite(text):
             problemas.append('Vocero no confirma un trámite administrativo para el enlace de Clip. Indica que el envío no está confirmado y evita prometer un envío futuro.')
         incorrectos=self.importes_no_confirmados(text or '')
@@ -609,12 +614,13 @@ class ComercialTools:
         if not self.continuidad_propuestas:
             disponibles = [t for t in disponibles if t["function"]["name"] != "comercial_continuidad_propuesta"]
         disponibles = [t for t in disponibles if t["function"]["name"] not in _ACCIONES_CONSULTA.values()]
-        if self.modalidades_comerciales and self.cotizaciones == [] and not self.cotizacion_preparada:
+        if not self.evidencia_comercial_contextual and self.modalidades_comerciales and self.cotizaciones == [] and not self.cotizacion_preparada:
             sin_referencia = {"comercial_catalogo","comercial_preparar","comercial_memoria"}
             disponibles = [t for t in disponibles if t["function"]["name"] in sin_referencia]
         if self.comparar_alternativas:
             disponibles = [self._catalogo_con_alternativas(t) if t["function"]["name"] == "comercial_catalogo" else t
                            for t in disponibles]
+        disponibles = [self._con_evidencia_comercial(t) for t in disponibles]
         consulta = self._con_evidencia_aviso(_CONSULTA) if self.evidencia_aviso_resolucion and not self.decisiones_contextuales else _CONSULTA
         operaciones = ["evaluar"]
         if self.consultas:
@@ -658,6 +664,21 @@ class ComercialTools:
                 "gestionId":{"type":"string","description":"Permiso vigente del mismo proyecto para programar o revocar."}}}}}
         return [*disponibles,consulta,*([decision] if self.decisiones_contextuales and
             (general or self.decisiones or self.consultas or self.cotizaciones or self.cotizacion_preparada) else [])]
+
+    def _con_evidencia_comercial(self, herramienta: dict) -> dict:
+        funcion = herramienta["function"]
+        nombre = funcion["name"]
+        if not self.evidencia_comercial_contextual or nombre not in {"comercial_preparar","comercial_aceptar"}:
+            return herramienta
+        parametros = funcion["parameters"]
+        evidencia = {"type":"string","minLength":1,"maxLength":300,"description":(
+            "Fragmento literal del turno que solicita la propuesta o el cambio de alcance."
+            if nombre=="comercial_preparar" else
+            "Fragmento literal de aceptación inequívoca en respuesta al aviso entregado de esa versión aprobada."
+        )}
+        requeridos = [*parametros["required"],"evidencia"] if nombre=="comercial_preparar" else parametros["required"]
+        return {**herramienta,"function":{**funcion,"parameters":{**parametros,
+            "properties":{**parametros["properties"],"evidencia":evidencia},"required":requeridos}}}
 
     @staticmethod
     def _catalogo_con_alternativas(t: dict) -> dict:
@@ -937,6 +958,7 @@ class ComercialTools:
             herramienta = self._con_evidencia_aviso(herramienta)
         if name == "comercial_catalogo" and self.comparar_alternativas:
             herramienta = self._catalogo_con_alternativas(herramienta)
+        herramienta = self._con_evidencia_comercial(herramienta)
         definition = herramienta["function"]["parameters"]
         campos=set(definition["properties"])
         if name=="comercial_consulta_interna" and self.continuidad_consultas:
@@ -1142,8 +1164,14 @@ class ComercialTools:
                 if action == "preparar":
                     if not self.modalidades_comerciales and any(isinstance(linea, dict) and linea.get("modalidad") for linea in args["conceptos"]):
                         return {"ok": False, "error": "modalidad_no_disponible"}
-                    body["propuesta"] = {k:v for k,v in args.items() if k not in {'cotizacionId','nuevaNegociacion','actualizarAlcance','version','proyecto','consultaId'}}
+                    body["propuesta"] = {k:v for k,v in args.items() if k not in {'cotizacionId','nuevaNegociacion','actualizarAlcance','version','proyecto','consultaId','evidencia'}}
                     body['mensajeOrigenId']=self.inbound_message_id
+                    if "evidencia" in args:
+                        evidencia = args["evidencia"]
+                        origen = self._origen_evidencia_decision(evidencia) if isinstance(evidencia,str) else None
+                        if not origen:
+                            return {"ok":False,"error":"decision_sin_evidencia"}
+                        body.update(mensajeOrigenId=origen,dispatchId=self.dispatch_id,evidencia=evidencia)
                     body.update({k:args[k] for k in ('cotizacionId','nuevaNegociacion','actualizarAlcance','version','proyecto','consultaId') if k in args})
                 elif action in {"consulta_interna", "consulta_seguimiento"}:
                     evidencia=args.get("avisoResolucion")
@@ -1203,7 +1231,13 @@ class ComercialTools:
                         body["mensajeAvisoId"] = self.inbound_message_id
                 if action == "aceptar":
                     body["mensajeId"] = self.inbound_message_id
-                    if self.cobros_generales:
+                    if "evidencia" in args:
+                        evidencia = args["evidencia"]
+                        origen = self._origen_evidencia_decision(evidencia) if isinstance(evidencia,str) else None
+                        if not origen:
+                            return {"ok":False,"error":"decision_sin_evidencia"}
+                        body.update(mensajeId=origen,dispatchId=self.dispatch_id)
+                    elif self.cobros_generales:
                         body["dispatchId"] = self.dispatch_id
                 if action == "continuidad_propuesta":
                     origen = self._origen_literal(args["evidencia"]) if isinstance(args["evidencia"],str) else None
@@ -1360,6 +1394,7 @@ class ComercialTools:
                     self.aviso_aprobacion_contextual = payload.get("avisoAprobacionContextual") is True
                     self.seguimiento_gestion = payload.get("seguimientoGestion") is True
                     self.seguimiento_gestion_contextual = payload.get("seguimientoGestionContextual") is True
+                    self.evidencia_comercial_contextual = payload.get("evidenciaComercialContextual") is True
                     self.permisos_seguimiento = [p for p in (payload.get("permisosSeguimiento") or []) if isinstance(p,dict)]
                     self.decisiones = payload.get("decisiones") or []
                     self.modalidades_comerciales = payload.get("modalidadesComerciales") is True

@@ -172,7 +172,7 @@ async def recibir(request: Request) -> Any:
         seguimiento=payload.get("seguimiento")
         valid_followup = (
             isinstance(seguimiento,dict) and not has_demo_scope(payload) and payload.get("messages")==[]
-            and (_texto(seguimiento.get("gestionId")) or _texto(seguimiento.get("cotizacionId"))) and type(seguimiento.get("franja")) is int
+            and (seguimiento.get("aviso") is True or _texto(seguimiento.get("gestionId")) or _texto(seguimiento.get("cotizacionId"))) and type(seguimiento.get("franja")) is int
             and seguimiento["franja"] in (1,2) and isinstance(seguimiento.get("vence"),str)
             and datetime.fromisoformat(seguimiento["vence"].replace("Z","+00:00")).tzinfo is not None
         )

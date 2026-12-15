@@ -227,7 +227,10 @@ async def procesar_seguimiento(ctx:AppContext, payload:dict[str,Any]) -> None:
     if vence<=datetime.now(timezone.utc):
         await comando("seguimiento_resultado",omision="ventana_vencida")
         return
-    permisos=await crm._request("GET","/api/bot/comercial",params={"conversationId":hilo,"seguimientoId":tarea})
+    params = {"conversationId":hilo,"seguimientoId":tarea}
+    if contexto.get("historialConfigurable") is True:
+        params["historialLimite"] = str(ctx.settings.history_window)
+    permisos=await crm._request("GET","/api/bot/comercial",params=params)
     if es_caida(permisos.status_code):
         raise CrmError("Vocero no pudo comprobar el seguimiento")
     if permisos.status_code!=200:
@@ -236,8 +239,11 @@ async def procesar_seguimiento(ctx:AppContext, payload:dict[str,Any]) -> None:
     if control.get("soloPiloto") is True and canonical_identity(identidad) not in ctx.settings.tester_identities:
         await comando("seguimiento_resultado", omision="contacto_fuera_del_alcance")
         return
+    es_aviso = contexto.get("aviso") is True
+    aviso = control.get("aviso") if es_aviso else None
     referencia = "gestionId" if contexto.get("gestionId") else "cotizacionId"
-    if not control.get("activo") or control.get(referencia)!=contexto.get(referencia):
+    vigente = isinstance(aviso,dict) if es_aviso else control.get(referencia)==contexto.get(referencia)
+    if not control.get("activo") or not vigente:
         if not control.get("resultado"):
             await comando("seguimiento_resultado",omision="contexto_no_disponible")
         return
@@ -253,7 +259,7 @@ async def procesar_seguimiento(ctx:AppContext, payload:dict[str,Any]) -> None:
         return
     comercial=datos.json()
     propuesta=next((q for q in comercial.get("cotizaciones",[]) if q.get("id")==control.get("cotizacionId")),None)
-    if referencia=="cotizacionId" and (not propuesta or propuesta.get("estado")!="aprobada"):
+    if not es_aviso and referencia=="cotizacionId" and (not propuesta or propuesta.get("estado")!="aprobada"):
         await comando("seguimiento_resultado",omision="contexto_no_disponible")
         return
     perfil = await resolve_profile(ctx)
@@ -271,7 +277,7 @@ async def procesar_seguimiento(ctx:AppContext, payload:dict[str,Any]) -> None:
     ):
         await comando("seguimiento_resultado",omision="etapa_modificada")
         return
-    proyecto=control.get("proyecto") or (propuesta or {}).get("proyecto")
+    proyecto=(aviso or {}).get("proyecto") or control.get("proyecto") or (propuesta or {}).get("proyecto")
     memoria=[d for d in (comercial.get("ecp") or {}).get("memoria",[])
              if proyecto and d.get("proyecto")==proyecto]
     conv=Conversation(id=0,wa_identity=identidad,greeted=True)
@@ -280,7 +286,17 @@ async def procesar_seguimiento(ctx:AppContext, payload:dict[str,Any]) -> None:
     mensajes=[{"role":"system","content":prompt}]
     mensajes.extend({"role":"user" if m["direccion"]=="in" else "assistant","content":m["texto"]}
                     for m in control.get("historial",[]) if m.get("texto"))
-    mensajes.append({"role":"system","content":(
+    if es_aviso:
+        mensajes.append({"role":"system","content":(
+            "Vocero enviará los hechos comerciales acreditados que siguen. Escribe solamente un complemento útil y "
+            "específico que relacione la solución con la necesidad de este cliente o explique cómo avanzar. "
+            "Conserva los hechos de Vocero: evita repetir sus cifras y condiciones, prometer resultados o afirmar "
+            "nuevos estados comerciales. Si falta información, ofrece aclararla. No incluyas enlaces, importes "
+            "ni una segunda solicitud de aceptación. Devuelve solo JSON con el campo texto; deja texto vacío "
+            "si no hay una contribución concreta. "+json.dumps({"proyecto":proyecto,"tipo":aviso.get("tipo"),
+                "aviso_acreditado":aviso.get("hechos"),"memoria":memoria},ensure_ascii=False))})
+    else:
+        mensajes.append({"role":"system","content":(
         "Valora si es útil continuar esta gestión autorizada. El mensaje debe facilitar un paso concreto sin repetir asesoría "
         "ni presionar. Si es el último seguimiento, deja abierta la conversación. Respeta pausas y compromisos de contacto. "
         "No uses herramientas, enlaces de cobro, promociones ni afirmaciones de operaciones. "
@@ -313,6 +329,11 @@ async def procesar_seguimiento(ctx:AppContext, payload:dict[str,Any]) -> None:
         return
     finally:
         consumo_actual.reset(token)
+    if es_aviso and isinstance(texto,str):
+        from app.comercial_v1 import ComercialTools
+        verificador = ComercialTools(crm, hilo, tarea, "")
+        if verificador.importes_no_confirmados(texto, exigir_fuente=True) or "://" in texto:
+            texto = None
     if isinstance(texto,str) and texto.strip() and len(texto.encode("utf-16-le"))//2<=4096:
         contenido = a_whatsapp(texto.strip())
         try:

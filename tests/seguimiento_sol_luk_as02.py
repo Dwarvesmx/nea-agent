@@ -23,6 +23,8 @@ from tests.conftest import CRM_CONV_ID, IDENTITY, crm_context, make_ctx
 CASOS = {
     "prospecto": ("Óptica móvil", "asesoramiento", "Instalo una óptica móvil los fines de semana. "
                  "Me gustaría ordenar los pedidos sin tener que quedarme pendiente del teléfono."),
+    "aviso": ("Recepción de instrumentos", "propuesta", "El encargado recibe equipos mientras da clases y "
+              "necesita saber quién llegará incluso si tiene alumnos."),
     "propuesta": ("Agenda de un estudio de cerámica", "propuesta", "Ya vi la propuesta. "
                  "Me preocupa tener que aprender todo antes de atender los talleres de enero."),
 }
@@ -96,6 +98,11 @@ async def main(caso, franjas):
             objetivo["cotizacionId"] = "propuesta-sintetica"
             cotizaciones.append({"id":"propuesta-sintetica","estado":"aprobada","proyecto":proyecto})
         plan = {"activo":True, **objetivo, "historial":[{"direccion":"in","texto":mensaje}]}
+        if caso=="aviso":
+            objetivo["aviso"]=True
+            plan["aviso"]={"tipo":"aprobacion","proyecto":proyecto,
+                "hechos":"Aprobada agenda para recibir instrumentos, dos franjas por día, confirmación por WhatsApp. "
+                        "Pago único $1,799 MXN y sin mensualidad. Podemos aclarar dudas del alcance."}
         crm = CrmSimulado(plan, cotizaciones)
         ctx.crm = crm
         for franja in range(1, franjas+1):

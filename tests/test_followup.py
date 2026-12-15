@@ -260,3 +260,28 @@ async def test_piloto_sin_contacto_en_lista_no_infiere_ni_despacha(ctx, respx_mo
         assert json.loads(resultado.calls.last.request.content)["omision"]=="contacto_fuera_del_alcance"
     finally:
         await ctx.crm.aclose()
+
+
+async def test_aviso_contextual_propone_un_complemento_sin_sustituir_hechos(ctx, respx_mock, monkeypatch):
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    ctx.profile=ProfileProvider(ctx.crm)
+    ctx.llm.replies=[LlmReply(content=json.dumps({"texto":"Así puedes organizar las entregas mientras das clases."}))]
+    respx_mock.get(f"{CRM_URL}/api/bot/context").respond(200,json=crm_context())
+    respx_mock.get(f"{CRM_URL}/api/bot/profile").respond(200,json={"profile":{"instructions":"Somos ModoNext."}})
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial",params={
+        "conversationId":CRM_CONV_ID,"seguimientoId":"aviso-1","historialLimite":str(ctx.settings.history_window),
+    }).respond(200,json={"activo":True,"aviso":{"proyecto":"Recepción","tipo":"aprobacion",
+        "hechos":"Total aprobado $1,799 MXN"},"historial":[{"direccion":"in","texto":"Doy clases todo el día."}]})
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial",params={"conversationId":CRM_CONV_ID}).respond(200,json={"cotizaciones":[]})
+    resultado=respx_mock.post(f"{CRM_URL}/api/bot/comercial").mock(side_effect=[
+        httpx.Response(200,json={"resultadoNegocio":"generacion_reservada","intento":1}),
+        httpx.Response(200,json={"resultadoNegocio":"aviso_contextual_preparado"}),
+    ])
+    await procesar_seguimiento(ctx,{"dispatchId":"aviso-1","conversation":{"id":CRM_CONV_ID},
+        "contact":{"identity":IDENTITY},"seguimiento":{"aviso":True,"franja":1,"historialConfigurable":True,
+        "vence":(utcnow()+timedelta(minutes=10)).isoformat()}})
+    assert json.loads(resultado.calls.last.request.content)["texto"] == "Así puedes organizar las entregas mientras das clases."
+    assert ctx.llm.calls[0]["tools"] is None
+    prompt=json.dumps(ctx.llm.calls[0]["messages"],ensure_ascii=False)
+    assert "Total aprobado $1,799 MXN" in prompt and "Doy clases todo el día" in prompt
+    await ctx.crm.aclose()

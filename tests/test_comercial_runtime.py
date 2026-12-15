@@ -127,7 +127,7 @@ async def test_documento_sin_peticion_no_puede_ordenar_cotizacion(respx_mock):
     await crm.aclose()
 
 
-async def test_consulta_comercial_no_envia_solo_emoji_ni_regenera_por_brevedad(respx_mock):
+async def test_turno_comercial_no_sustituye_la_respuesta_por_forma_del_mensaje(respx_mock):
     from app.turn import _tool_loop
     crm = CrmClient("http://crm.test", "synthetic-commercial-key")
     respx_mock.get("http://crm.test/api/bot/comercial").mock(return_value=httpx.Response(200, json={"cotizaciones": []}))
@@ -141,7 +141,7 @@ async def test_consulta_comercial_no_envia_solo_emoji_ni_regenera_por_brevedad(r
                           dispatch_id="d", comercial_inbound_id="m", comercial_enabled=True,
                           comercial_inbound_text="Para mi lavandería, ¿qué página recomiendas y cuánto cuesta?")
     result = await _tool_loop(ctx, [], runtime)
-    assert result.startswith("No pude preparar una respuesta clara")
+    assert result == "🚲"
     assert ctx.llm.calls == 1
     assert runtime.handoff_reason is None
     runtime_corto = ToolRuntime(ctx, Conversation(2, "fixture"), "trusted", tz=ZoneInfo("UTC"),

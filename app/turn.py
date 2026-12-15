@@ -460,10 +460,11 @@ async def run_turn(
         messages[-1]["content"] = [{"type": "text", "text": user_text}] + [
             {"type": "image_url", "image_url": {"url": uri}} for uri in image_uris
         ]
-    # Hostilidad sostenida (AC-18): el CONTEO es determinista — el LLM salió
-    # flaky contando entre turnos. Al tercer strike: alerta en el turno y
-    # handoff garantizado más abajo aunque el modelo no llame la herramienta.
-    streak = hostile_streak([m.content for m in history if m.role == "user"])
+    # El canal comercial gestiona la atención humana con sus herramientas y
+    # evidencia del turno. El contador heredado solo atiende el canal anterior.
+    streak = 0 if comercial_disponible else hostile_streak(
+        [m.content for m in history if m.role == "user"]
+    )
     if streak >= 3:
         messages.append({"role": "system", "content": HOSTILITY_ALERT})
     # Candado de cierre: conversación que no va a ningún lado. Se despide con
@@ -870,18 +871,12 @@ async def _tool_loop(
                 except (ConsumoBloqueado, LlmExhausted):
                     return await runtime.comercial_respuesta(candidato_comercial) or runtime.respaldo_comercial()
             resultado = await runtime.comercial_respuesta(reply.content)
-            entrada = getattr(getattr(runtime, "_comercial", None), "inbound_text", None) or ""
             solo_simbolos = bool(resultado and not any(c.isalnum() for c in resultado))
             registrar_llm("respuesta_comercial_verificada", correlation_id=getattr(reply, "correlation_id", None),
                           turno_hash=runtime.comercial_turno_hash() if runtime.comercial_tools() else None,
                           longitud_entrada=len(reply.content or ""), longitud_salida=len(resultado or ""),
                           modificada=resultado != reply.content, solo_simbolos=solo_simbolos,
                           reparaciones=reparaciones_comerciales)
-            if (runtime.comercial_tools() and solo_simbolos
-                    and ("?" in entrada or "¿" in entrada or len(entrada.split()) >= 5)):
-                registrar_llm("respuesta_comercial_solo_simbolos", correlation_id=getattr(reply, "correlation_id", None), longitud_texto=len(resultado),
-                              reparaciones=reparaciones_comerciales)
-                return "No pude preparar una respuesta clara a tu consulta. ¿Podrías repetirme qué información necesitas?"
             return resultado  # verifica recibo comercial antes de responder
         if runtime.comercial_tools():
             registrar_llm("herramientas_comerciales_turno", turno_hash=runtime.comercial_turno_hash(),
