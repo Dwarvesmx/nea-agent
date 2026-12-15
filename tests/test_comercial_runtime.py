@@ -103,6 +103,25 @@ async def test_ampliacion_con_material_usa_referencias_del_despacho_y_conserva_r
     await crm.aclose()
 
 
+async def test_preparacion_idempotente_conserva_recibo_y_permite_pedir_aprobacion(respx_mock):
+    from app.comercial_v1 import ComercialTools
+
+    crm = CrmClient("http://crm.test", "synthetic-commercial-key")
+    recibo = {"cotizacionId": "q", "version": 1, "estado": "pendiente", "consentimiento": {}}
+    respx_mock.post("http://crm.test/api/bot/comercial").mock(side_effect=[
+        httpx.Response(200, json={**recibo, "resultadoNegocio": "cotizacion_creada"}),
+        httpx.Response(200, json={**recibo, "resultadoNegocio": "sin_cambios"}),
+        httpx.Response(200, json=recibo),
+    ])
+    tools = ComercialTools(crm, "conv", "despacho", "mensaje", enabled=True)
+    solicitud = {"conceptos": [{"productoId": "web", "cantidad": 1}]}
+    assert (await tools.execute("comercial_preparar", solicitud, "primera"))["ok"]
+    assert (await tools.execute("comercial_preparar", {**solicitud, "nuevaNegociacion": True}, "segunda"))["ok"]
+    assert (await tools.execute("comercial_solicitar_aprobacion", {"cotizacionId": "q", "version": 1}, "revision"))["ok"]
+    assert tools.preparacion_confirmada["cotizacionId"] == "q"
+    await crm.aclose()
+
+
 async def test_documento_sin_peticion_no_puede_ordenar_cotizacion(respx_mock):
     from app.turn import _tool_loop
     crm = CrmClient("http://crm.test", "synthetic-commercial-key")

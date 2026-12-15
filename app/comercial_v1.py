@@ -1072,7 +1072,13 @@ class ComercialTools:
             if actual and str(actual.get("proyecto") or "").casefold()!=self.proyecto_mencionado.casefold():
                 return {"ok":False,"error":"referencia_cotizacion_distinta",
                         "detalle":"La cotización no coincide con el proyecto mencionado. Para recuperar otro proyecto, busca su referencia."}
-        if self.busqueda is not None and name not in {"comercial_catalogo", "comercial_consulta_interna", "comercial_consulta_seguimiento", "comercial_consultar_interna", "comercial_memoria"} and not (name == "comercial_preparar" and args.get("nuevaNegociacion")):
+        referencia = (args.get("cotizacionId"), args.get("version"))
+        referencia_contextual = (
+            self.evidencia_comercial_contextual and name == "comercial_aceptar" and isinstance(args.get("evidencia"), str)
+        ) or (
+            name == "comercial_contratar" and referencia in self.aceptaciones_del_turno
+        )
+        if not referencia_contextual and self.busqueda is not None and name not in {"comercial_catalogo", "comercial_consulta_interna", "comercial_consulta_seguimiento", "comercial_consultar_interna", "comercial_memoria"} and not (name == "comercial_preparar" and args.get("nuevaNegociacion")):
             if self.busqueda["coincidencias"] != 1:
                 return {"ok": False, "error": "seleccionar_negociacion"}
             seleccion = self.busqueda["cotizaciones"][0]
@@ -1088,7 +1094,7 @@ class ComercialTools:
             "comercial_consulta_seguimiento",
         }:
             return {"ok": False, "error": "version_historica_solo_consulta"}
-        if self.busqueda is None and len(self.cotizaciones or []) > 1 and (
+        if not referencia_contextual and self.busqueda is None and len(self.cotizaciones or []) > 1 and (
             name in {"comercial_aceptar", "comercial_contratar", "comercial_enlace_cobro"}
             or (name == "comercial_preparar" and args.get("actualizarAlcance"))
         ):
@@ -1346,6 +1352,12 @@ class ComercialTools:
             if name == "comercial_preparar":
                 revision = args.get("actualizarAlcance") is True
                 esperado = "revision_creada" if revision else "cotizacion_creada"
+                confirmada = self.preparacion_confirmada or {}
+                if (payload.get("resultadoNegocio") == "sin_cambios" and confirmada.get("cotizacionId")
+                        and payload.get("cotizacionId") == confirmada.get("cotizacionId")
+                        and payload.get("version") == confirmada.get("version")):
+                    self.error_operacion = False
+                    return {"ok": True, "data": payload}
                 if (payload.get("resultadoNegocio") != esperado or
                     (revision and (payload.get("cotizacionId") != args.get("cotizacionId") or
                                    payload.get("version") != (args.get("version") or 0) + 1)) or
