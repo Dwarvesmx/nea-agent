@@ -377,6 +377,7 @@ async def run_turn(
     comprobantes: list[str] = []
     materiales_comerciales: list[tuple[str,str]] = []
     adjuntos_zernio = 0
+    audio_directo = False
     for m in inbound:
         if turno.dispatch_id and m.comprobante_zernio and m.wa_message_id and m.type in ('image', 'document') and m.media_mime in {
             'application/pdf', 'image/png', 'image/jpeg', 'image/webp',
@@ -397,6 +398,7 @@ async def run_turn(
                     parts.append("[Hay más archivos que los que puedo leer en este turno. Pide que los envíen en otro mensaje.]")
                 continue
         part = await media.describe_item(ctx, m)
+        audio_directo |= bool(m.wa_message_id and part.audio_transcrito)
         if local and m.wa_message_id and m.type in ("image","document") and (
             part.image_data_uri or part.scan_pages or part.contenido_extraido
         ):
@@ -507,8 +509,27 @@ async def run_turn(
         comercial_fragmentos=tuple((m.wa_message_id,m.text) for m in inbound if m.wa_message_id and m.text),
         comercial_comprobantes=tuple(comprobantes),
         comercial_materiales=tuple(materiales_comerciales),
-        adjunto_sin_peticion=bool(adjuntos_zernio and not any((m.text or "").strip() for m in inbound)),
+        adjunto_sin_peticion=bool(adjuntos_zernio and not audio_directo and not any((m.text or "").strip() for m in inbound)),
     )
+    voz_disponible = bool(turno and not prueba and not settings.cloud_mode and not settings.multi_org and voz.disponible() and
+                          any(m.channel == "whatsapp" for m in inbound))
+    if voz_disponible:
+        recibido = "audio" if any(m.type == "audio" for m in inbound) else "otro formato"
+        messages.append({"role": "system", "content": (
+            f"Formato recibido: {recibido}. Según la preferencia del cliente y el caso, antepone a tu respuesta final una "
+            "línea ENTREGA: texto, ENTREGA: voz o ENTREGA: mixta. Usa mixta cuando convenga conservar el texto, "
+            "por ejemplo para un enlace, datos de pago o instrucciones. La segunda línea empieza la respuesta al cliente."
+        )})
+    agenda_comercial = bool(comercial_disponible and ctx.agenda_enabled)
+    agenda_pendiente = bool(offered and agenda_comercial)
+    if agenda_comercial:
+        messages.append({"role": "system", "content": (
+            ("Hay una oferta de horarios en el contexto. " if agenda_pendiente else "") +
+            "Si el cliente elige inequívocamente un horario ofrecido, ejecuta la reserva o "
+            "reprogramación ahora. Solo un recibo de Agenda acredita una confirmación. Para la respuesta final, usa "
+            "como primera línea AGENDA: conversar si hablas de una cita existente, cambió de asunto o todavía falta elegir. "
+            "Si intentas confirmar o mover la cita, usa AGENDA: gestionar. Después agrega el formato de entrega si corresponde."
+        )})
     if comercial_disponible:
         registrar_llm("perfil_comercial_turno", turno_hash=runtime.comercial_turno_hash(),
                       huella_instrucciones=sha256((profile.instructions or "").encode()).hexdigest())
@@ -545,7 +566,7 @@ async def run_turn(
         try:
             if runtime.comercial_tools():
                 correccion = await ctx.llm.complete(messages, tools=None)
-                final_text = await runtime.comercial_respuesta(correccion.content)
+                final_text = await runtime.comercial_respuesta(_metadatos_salida(correccion.content, runtime))
             else:
                 final_text = await _tool_loop(ctx, messages, runtime)
         except ConsumoBloqueado:
@@ -566,6 +587,12 @@ async def run_turn(
             and not runtime.routed_out and not (final_text or "").strip()):
         final_text = runtime.respaldo_comercial()
 
+    if (not runtime.booked and comercial_disponible
+            and (agenda_pendiente or runtime.intento_reserva or runtime.decision_agenda == "gestionar")
+            and not cuota_bloqueada and not runtime.handoff_reason and not runtime.comercial_oferta_externa
+            and not runtime.demo_offer and not runtime.routed_out and runtime.decision_agenda != "conversar"):
+        final_text = "Todavía no tengo una cita confirmada. Puedo volver a revisar los horarios contigo."
+
     # Backstop determinista: al tercer strike el handoff SUCEDE, lo haya
     # llamado el modelo o no (la regla de negocio no depende de su humor).
     if streak >= 3 and runtime.handoff_reason is None:
@@ -579,11 +606,9 @@ async def run_turn(
     if final_text and final_text.strip():
         final_text = runtime.demo_offer or a_whatsapp(runtime.finalize_reply(final_text.strip()))
     if final_text and final_text.strip():
-        quiere_voz = (identidad in settings.voz_identities and not prueba and not comprobantes and not runtime.demo_offer and not runtime.routed_out
-                      and not runtime.booked and runtime.comercial_ultimo_resultado is None
-                      and voz.prefiere_voz(user_text, any(m.type == "audio" for m in inbound)))
+        quiere_voz = voz_disponible and not cuota_bloqueada and not runtime.demo_offer and runtime.formato_salida != "texto"
         sent = await _send(ctx, conv.id, str(crm_conv_id), final_text, handoff_reason=runtime.handoff_reason, turno=turno,
-                           quiere_voz=quiere_voz)
+                           quiere_voz=quiere_voz, voz_con_texto=runtime.formato_salida == "mixta")
         if sent:
             await ctx.store.add_message(conv.id, "assistant", final_text)
     if runtime.comercial_tools():
@@ -802,6 +827,24 @@ def _respuesta_invalida(texto: str | None, previos: list[str]) -> str | None:
     return None
 
 
+def _metadatos_salida(text: str | None, runtime: ToolRuntime) -> str | None:
+    if not text:
+        return text
+    lineas = text.splitlines(keepends=True)
+    for _ in range(2):
+        if not lineas:
+            break
+        campo, _, valor = lineas[0].strip().partition(": ")
+        if campo == "ENTREGA" and valor in {"texto", "voz", "mixta"}:
+            runtime.formato_salida = valor
+        elif campo == "AGENDA" and valor in {"conversar", "gestionar"}:
+            runtime.decision_agenda = valor
+        else:
+            break
+        lineas.pop(0)
+    return "".join(lineas)
+
+
 async def _tool_loop(
     ctx: AppContext, messages: list[dict[str, Any]], runtime: ToolRuntime
 ) -> str | None:
@@ -855,9 +898,10 @@ async def _tool_loop(
                 )
             except (LlmExhausted, ConsumoBloqueado):
                 return runtime.respaldo_comercial()
-            return await runtime.comercial_respuesta(reply.content) or runtime.respaldo_comercial()
+            return await runtime.comercial_respuesta(_metadatos_salida(reply.content, runtime)) or runtime.respaldo_comercial()
         if not reply.tool_calls:
-            observaciones=runtime.comercial_observaciones(reply.content)
+            respuesta_texto = _metadatos_salida(reply.content, runtime)
+            observaciones=runtime.comercial_observaciones(respuesta_texto)
             if observaciones and reparaciones_comerciales < 1:
                 if reply.content and _respuesta_invalida(reply.content, []) is None:
                     candidato_comercial = reply.content
@@ -868,9 +912,10 @@ async def _tool_loop(
                     reparada = await ctx.llm.complete(messages, tools=None)
                     if reparada.content and not reparada.tool_calls:
                         reply = reparada
+                        respuesta_texto = _metadatos_salida(reparada.content, runtime)
                 except (ConsumoBloqueado, LlmExhausted):
                     return await runtime.comercial_respuesta(candidato_comercial) or runtime.respaldo_comercial()
-            resultado = await runtime.comercial_respuesta(reply.content)
+            resultado = await runtime.comercial_respuesta(respuesta_texto)
             solo_simbolos = bool(resultado and not any(c.isalnum() for c in resultado))
             registrar_llm("respuesta_comercial_verificada", correlation_id=getattr(reply, "correlation_id", None),
                           turno_hash=runtime.comercial_turno_hash() if runtime.comercial_tools() else None,
@@ -935,7 +980,7 @@ async def _tool_loop(
 SEND_ATTEMPTS = 4  # backoff 1 s, 2 s, 4 s entre intentos (~7 s en el turno)
 
 
-async def _send(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str, *, handoff_reason: str | None = None, turno: _Turno | None = None, quiere_voz: bool = False) -> bool:
+async def _send(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str, *, handoff_reason: str | None = None, turno: _Turno | None = None, quiere_voz: bool = False, voz_con_texto: bool = False) -> bool:
     """Envía vía el CRM. Si el turno agota sus reintentos, la respuesta NO se
     descarta: se encola en pending_send y el SenderWorker la reintenta con
     backoff hasta entregar o agotar 24 h (incidente 2026-08-03)."""
@@ -955,14 +1000,14 @@ async def _send(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str, *, h
         # Si el proceso muere, la fila vuelve a ser elegible al vencerla.
         pending_id = await ctx.store.enqueue_pending_send(
             conv_id, crm_conv_id, text, org_id, org_slug, dispatch_id, response_id,
-            utcnow() + timedelta(minutes=2),
+            utcnow() + timedelta(minutes=2, seconds=ctx.settings.llm_timeout_seconds if quiere_voz else 0),
             handoff_reason=handoff_reason or "",
         )
-    nota = await voz.sintetizar(text, dispatch_id) if durable and dispatch_id and quiere_voz and not handoff_reason else None
+    nota = await voz.sintetizar(text, dispatch_id, timeout=ctx.settings.llm_timeout_seconds) if durable and dispatch_id and quiere_voz and not handoff_reason else None
     for attempt in range(SEND_ATTEMPTS):
         try:
             if response_id:
-                result = await ctx.crm.send_message(crm_conv_id, text, response_id=response_id, **({"dispatch_id": dispatch_id} if dispatch_id else {}), **({"handoff_reason": handoff_reason} if handoff_reason else {}), **({"nota_ogg": b64encode(nota).decode("ascii")} if nota else {}))
+                result = await ctx.crm.send_message(crm_conv_id, text, response_id=response_id, **({"dispatch_id": dispatch_id} if dispatch_id else {}), **({"handoff_reason": handoff_reason} if handoff_reason else {}), **({"nota_ogg": b64encode(nota).decode("ascii")} if nota else {}), **({"nota_con_texto": True} if nota and voz_con_texto else {}))
                 if turno is not None and handoff_reason and isinstance(result, dict):
                     turno.handoff_managed = result.get("handoffManaged") is True
             else:

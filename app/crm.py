@@ -294,12 +294,15 @@ class CrmClient:
         data = resp.json()
         return [item for item in data.get("chunks", [])[:6] if isinstance(item, dict) and isinstance(item.get("text"), str)]
 
-    async def send_message(self, conversation_id: str, text: str, *, dispatch_id: str = "", response_id: str = "", handoff_reason: str = "", nota_ogg: str = "") -> dict[str, Any]:
+    async def send_message(self, conversation_id: str, text: str, *, dispatch_id: str = "", response_id: str = "", handoff_reason: str = "", nota_ogg: str = "", nota_con_texto: bool = False) -> dict[str, Any]:
         resp = await self._request(
             "POST",
             "/api/bot/messages",
-            json={"conversationId": conversation_id, "text": text, **({"dispatchId": dispatch_id} if dispatch_id else {}), **({"responseId": response_id} if response_id else {}), **({"handoffReason": canonical_handoff_reason(handoff_reason)} if handoff_reason else {}), **({"notaOgg": nota_ogg} if nota_ogg else {})},
+            json={"conversationId": conversation_id, "text": text, **({"dispatchId": dispatch_id} if dispatch_id else {}), **({"responseId": response_id} if response_id else {}), **({"handoffReason": canonical_handoff_reason(handoff_reason)} if handoff_reason else {}), **({"notaOgg": nota_ogg, "notaConTexto": nota_con_texto} if nota_ogg else {})},
         )
+        if nota_ogg and resp.status_code == 413:
+            return await self.send_message(conversation_id, text, dispatch_id=dispatch_id,
+                                           response_id=response_id, handoff_reason=handoff_reason)
         if resp.status_code == 409:
             raise CrmConflict(_conflict_code(resp))
         if resp.status_code != 200:

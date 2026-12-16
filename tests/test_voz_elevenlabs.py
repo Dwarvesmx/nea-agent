@@ -7,26 +7,23 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.consumo import ConsumoBloqueado, consumo_actual
-from app.config import Settings, canonical_identity
-from app.voz import prefiere_voz, sintetizar, texto_apto
+from app.turn import _metadatos_salida
+from app.voz import _segmentos, sintetizar
 
 
-def test_lista_de_voz_independiente_de_atencion_general():
-    assert not Settings(_env_file=None).voz_identities
-    config = Settings(_env_file=None, nea_voz_allowed_wa_ids="+52 1 5512345678")
-    assert canonical_identity("5215512345678") in config.voz_identities
-    assert "525512345679" not in config.voz_identities
-    assert not config.allowed_identities
+@pytest.mark.parametrize("formato", ["texto", "voz", "mixta"])
+def test_el_modelo_elige_formato_sin_reinterpretar_el_texto(formato):
+    runtime = SimpleNamespace()
+    texto = "El pago único es de $1,799 MXN. Esta es la cotización."
+    assert _metadatos_salida(f"AGENDA: conversar\nENTREGA: {formato}\n{texto}", runtime) == texto
+    assert runtime.formato_salida == formato
+    assert runtime.decision_agenda == "conversar"
 
 
-def test_modalidad_explicita_y_datos_comerciales_por_escrito(monkeypatch):
-    monkeypatch.setenv("NEA_VOZ_PREFERENCIA", "entrada_audio")
-    assert prefiere_voz("Respóndeme con una nota de voz", False)
-    assert prefiere_voz("¿Puedes orientarme?", True)
-    assert not prefiere_voz("Prefiero por escrito", True)
-    assert not texto_apto("La propuesta cuesta mil pesos.")
-    assert not texto_apto("Folio ABCDEF pendiente.")
-    assert texto_apto("Con gusto te explico cómo organizar tu menú.")
+def test_segmentos_conservan_todo_el_contenido():
+    texto = "Valor: 19 pesos. " * 350
+    partes = list(_segmentos(texto, 5000))
+    assert len(partes) == 2 and "".join(partes) == texto
 
 
 @pytest.mark.skipif(not which("ffmpeg") or not which("ffprobe"), reason="Requiere herramientas de audio")
@@ -37,7 +34,9 @@ async def test_elevenlabs_mock_reserva_convierte_y_no_duplica(monkeypatch, respx
         "NEA_VOZ_MAX_CARACTERES_PERIODO": "1000",
     }.items():
         monkeypatch.setenv(key, value)
-    mp3 = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25",
+    monkeypatch.setenv("NEA_VOZ_ALLOWED_WA_IDS", "")
+    monkeypatch.setenv("NEA_VOZ_MAX_SEGUNDOS", "45")
+    mp3 = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=55",
                "-f", "mp3", "pipe:1"], capture_output=True, check=True, timeout=7).stdout
     proveedor = respx_mock.post("https://api.elevenlabs.io/v1/text-to-speech/voz_fixture").respond(
         200, content=mp3, headers={"character-cost": "4"}
@@ -53,13 +52,18 @@ async def test_elevenlabs_mock_reserva_convierte_y_no_duplica(monkeypatch, respx
     cuenta = SimpleNamespace(organizacion="org_fixture", reservar=AsyncMock(side_effect=reservar), medir_sintesis=AsyncMock())
     token = consumo_actual.set(cuenta)
     try:
-        texto = "Con gusto te explico el alcance general."
+        texto = "Te explico la propuesta de $1,799 MXN sin mensualidad. " * 10
         data = await sintetizar(texto, "despacho-fixture")
         assert data and data.startswith(b"OggS") and b"OpusHead" in data[:64]
         assert await sintetizar(texto, "despacho-fixture") is None
         assert proveedor.call_count == 1
         assert json.loads(proveedor.calls[0].request.content)["model_id"] == "eleven_flash_v2_5"
         cuenta.medir_sintesis.assert_any_await("sintesis_creditos_proveedor", 4)
-        cuenta.medir_sintesis.assert_any_await("voz_segundos_generados", 1)
+        segundos = cuenta.medir_sintesis.await_args.args[1]
+        assert segundos > 45
+        cuenta.reservar.assert_any_await("voz_segundos", segundos)
+        assert json.loads(proveedor.calls[0].request.content)["text"] == texto
+        proveedor.respond(503)
+        assert await sintetizar(texto, "despacho-proveedor-caido") is None
     finally:
         consumo_actual.reset(token)

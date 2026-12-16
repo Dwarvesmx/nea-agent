@@ -515,6 +515,9 @@ class ToolRuntime:
         self.handoff_reason: str | None = None  # se ejecuta DESPUÉS de la despedida
         self.booked = False
         self.booking_confirmation: dict[str, Any] | None = None
+        self.formato_salida = "texto"
+        self.decision_agenda = None
+        self.intento_reserva = False
         self.routed_out = False
         self.proposed = False
         self.etapa_movida: str | None = None
@@ -971,6 +974,7 @@ class ToolRuntime:
         }
 
     async def _book_session(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.intento_reserva = True
         chosen, error = await self._resolve_offered(args, "book_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
@@ -998,6 +1002,8 @@ class ToolRuntime:
             return await self._resync_offer(exc, "book_session")
         except AgendaUnavailable:
             return self._sin_agenda()
+        if not isinstance(result.get("bookingId"), str) or not result["bookingId"].strip():
+            return {"ok": False, "error": "reserva_sin_recibo"}
         await self._ctx.store.clear_offered_slots(self._conv.id)
         self.booked = True
         meeting_url, link_pending = _meeting(result)
@@ -1015,6 +1021,7 @@ class ToolRuntime:
             logger.warning("tools: no pude actualizar ficha tras booking: %s", exc)
         return {
             "ok": True,
+            "booking_id": result["bookingId"],
             # La etiqueta del slot ofrecido trae el día en palabras; la del
             # CRM es la corta. Se repite ESTA para que el lead lea el día.
             "label": chosen.label or result.get("label"),
@@ -1055,6 +1062,7 @@ class ToolRuntime:
         return "\n\n".join(parts)
 
     async def _reschedule_session(self, args: dict[str, Any]) -> dict[str, Any]:
+        self.intento_reserva = True
         chosen, error = await self._resolve_offered(args, "reschedule_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
@@ -1086,8 +1094,13 @@ class ToolRuntime:
                     "detalle": "el lead no tiene cita por delante; usa book_session",
                 }
             raise
+        if not isinstance(result.get("bookingId"), str) or not result["bookingId"].strip():
+            return {"ok": False, "error": "reserva_sin_recibo"}
         await self._ctx.store.clear_offered_slots(self._conv.id)
         self.booked = True
+        meeting_url, link_pending = _meeting(result)
+        self.booking_confirmation = {"label": chosen.label or result.get("label"),
+                                     "meeting_url": meeting_url, "link_pending": link_pending}
         return {
             "ok": True,
             "label": chosen.label or result.get("label"),

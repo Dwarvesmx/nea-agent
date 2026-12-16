@@ -1,4 +1,4 @@
-"""Síntesis opcional para la respuesta comercial ya validada."""
+"""Síntesis de la respuesta acreditada, con recuperación por texto."""
 import asyncio
 import json
 import logging
@@ -14,29 +14,37 @@ import httpx
 from app.consumo import ConsumoBloqueado, consumo_actual
 
 logger = logging.getLogger("nea.voz")
-MAX_BYTES = 400_000
-MAX_CARACTERES = 420
+MAX_NOTA_BYTES = 16 * 1024 * 1024  # Capacidad de audio WhatsApp, también aplicada en Vocero.
+# La fuente MP3 usa 64 kbit/s y la nota Opus usa 32 kbit/s.
+MAX_FUENTE_BYTES = MAX_NOTA_BYTES * 2
+LIMITES_MODELO = {
+    "eleven_flash_v2_5": 40_000, "eleven_turbo_v2_5": 40_000,
+    "eleven_flash_v2": 30_000, "eleven_turbo_v2": 30_000,
+    "eleven_multilingual_v2": 10_000, "eleven_multilingual_v1": 10_000,
+    "eleven_v3": 5_000,
+}
 
 
-def prefiere_voz(texto: str, entrada_audio: bool) -> bool:
-    mensaje = texto.casefold()
-    if re.search(r"\b(?:por escrito|en texto|por texto|sin audio|no\b.{0,35}(?:audio|voz))\b", mensaje):
-        return False
-    preferencia = os.getenv("NEA_VOZ_PREFERENCIA", "solicitud")
-    solicita = re.search(r"\b(?:(?:resp[oó]ndeme|cont[eé]stame|d[ií]melo|dime|responde|contesta)\s+(?:con |por |en )?(?:una )?(?:audio|nota de voz)|(?:manda|env[ií]a)(?:me)? (?:un audio|una nota de voz)|por audio|en audio)\b", mensaje)
-    return bool(preferencia in {"solicitud", "entrada_audio"} and (solicita or (preferencia == "entrada_audio" and entrada_audio)))
+def disponible() -> bool:
+    return bool(
+        os.getenv("NEA_VOZ_SALIENTE_ENABLED") == "true"
+        and os.getenv("NEA_VOZ_PROVEEDOR") == "elevenlabs"
+        and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", os.getenv("NEA_VOZ_ID", ""))
+        and os.getenv("ELEVENLABS_API_KEY")
+    )
 
 
-def texto_apto(texto: str) -> bool:
-    return bool(0 < len(texto) <= MAX_CARACTERES and not re.search(
-        r"\d|[$€]|https?://|www\.|@|\b(?:cotiz\w*|folio\w*|pag\w*|precio\w*|tarifa\w*|"
-        r"importe\w*|costo\w*|contrat\w*|confirma\w*|spei|clip|clabe|transferencia|"
-        r"anticipo|factura\w*|mensualidad\w*|dep[oó]sito|vigencia|aprob\w*|autoriz\w*|"
-        r"cuesta|gratis|gratuito|condicion\w*|aviso\w*|pesos|d[oó]lares)\b", texto, re.I
-    ))
+def _segmentos(texto: str, limite: int):
+    while len(texto) > limite:
+        corte = max(texto.rfind(" ", 0, limite), texto.rfind("\n", 0, limite))
+        corte = corte + 1 if corte > 0 else limite
+        yield texto[:corte]
+        texto = texto[corte:]
+    if texto:
+        yield texto
 
 
-async def _convertir(data: bytes, max_segundos: int) -> tuple[bytes, int]:
+async def _convertir(partes: list[bytes]) -> tuple[bytes, int]:
     async def ejecutar(*args: str) -> bytes:
         p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
@@ -49,65 +57,71 @@ async def _convertir(data: bytes, max_segundos: int) -> tuple[bytes, int]:
                 p.kill()
                 await p.wait()
 
-    with TemporaryDirectory(prefix="nea-voz-") as tmp:
-        fuente = Path(tmp) / "entrada.mp3"
-        ogg = Path(tmp) / "nota.ogg"
-        fuente.write_bytes(data)
-        async with asyncio.timeout(10):
-            duracion = float(await ejecutar("ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mp3",
-                                            "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(fuente)))
-            if not math.isfinite(duracion) or not 0 < duracion <= max_segundos:
-                raise ValueError("duracion")
-            await ejecutar("ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", "mp3",
-                           "-i", str(fuente), "-map", "0:a:0", "-ac", "1", "-c:a", "libopus", "-b:a", "32k", str(ogg))
-            info = json.loads(await ejecutar(
-                "ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels:format=duration,format_name", "-of", "json", str(ogg)
-            ))
+    with TemporaryDirectory(prefix="nea-voz-") as carpeta:
+        tmp = Path(carpeta)
+        lista = tmp / "lista.txt"
+        archivos = []
+        for indice, data in enumerate(partes):
+            fuente = tmp / f"parte-{indice}.mp3"
+            fuente.write_bytes(data)
+            archivos.append(f"file '{fuente.name}'")
+        lista.write_text("\n".join(archivos), encoding="ascii")
+        ogg = tmp / "nota.ogg"
+        await ejecutar("ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", "concat",
+                       "-safe", "1", "-i", str(lista), "-map", "0:a:0", "-ac", "1", "-c:a", "libopus",
+                       "-b:a", "32k", "-vbr", "off", str(ogg))
+        info = json.loads(await ejecutar(
+            "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_entries",
+            "stream=codec_name,channels:format=duration,format_name", "-of", "json", str(ogg)
+        ))
         audio, formato = info["streams"][0], info["format"]
         segundos = float(formato["duration"])
-        if audio["codec_name"] != "opus" or audio["channels"] != 1 or formato["format_name"] != "ogg" or not 0 < segundos <= max_segundos:
-            raise ValueError("formato")
-        if ogg.stat().st_size > MAX_BYTES:
-            raise ValueError("tamano")
+        if (audio["codec_name"] != "opus" or audio["channels"] != 1 or formato["format_name"] != "ogg"
+                or not math.isfinite(segundos) or segundos <= 0 or ogg.stat().st_size > MAX_NOTA_BYTES):
+            raise ValueError("formato_o_tamano")
         return ogg.read_bytes(), math.ceil(segundos)
 
 
-async def sintetizar(texto: str, despacho: str) -> bytes | None:
-    if os.getenv("NEA_VOZ_SALIENTE_ENABLED") != "true" or os.getenv("NEA_VOZ_PROVEEDOR") != "elevenlabs":
-        return None
+async def sintetizar(texto: str, despacho: str, *, timeout: float = 45.0) -> bytes | None:
     cuenta = consumo_actual.get()
-    voz = os.getenv("NEA_VOZ_ID", "")
-    credencial = os.getenv("ELEVENLABS_API_KEY", "")
-    if not despacho or not cuenta or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", voz) or not credencial or not texto_apto(texto):
+    if not despacho or cuenta is None or not disponible() or not texto.strip():
         return None
     try:
-        tope = int(os.getenv("NEA_VOZ_MAX_SEGUNDOS", "45"))
         caracteres = int(os.getenv("NEA_VOZ_MAX_CARACTERES_PERIODO", "0"))
-        if not 1 <= tope <= 45 or not 0 < caracteres <= 1_000_000 or len(texto) > caracteres:
+        if caracteres < len(texto):
             return None
         operacion = uuid5(NAMESPACE_URL, f"nea-voz:{cuenta.organizacion}:{despacho}")
         await cuenta.reservar("sintesis_caracteres", len(texto), operacion=operacion, limite_organizacion=caracteres)
-        await cuenta.reservar("voz_segundos", tope)
-        async with httpx.AsyncClient(timeout=12, follow_redirects=False) as cliente:
-            async with cliente.stream(
-                "POST", f"https://api.elevenlabs.io/v1/text-to-speech/{voz}",
-                params={"output_format": "mp3_44100_64"},
-                headers={"xi-api-key": credencial, "accept": "audio/mpeg"},
-                json={"text": texto, "language_code": "es", "model_id": os.getenv("NEA_VOZ_MODELO", "eleven_flash_v2_5")},
-            ) as respuesta:
-                if respuesta.status_code != 200:
-                    logger.info("voz_fallback proveedor_http=%s", respuesta.status_code)
-                    return None
-                creditos = respuesta.headers.get("character-cost", "")
-                if re.fullmatch(r"[0-9]{1,8}", creditos) and int(creditos) > 0:
-                    await cuenta.medir_sintesis("sintesis_creditos_proveedor", int(creditos))
-                datos = bytearray()
-                async for bloque in respuesta.aiter_bytes():
-                    if len(datos) + len(bloque) > 1_000_000:
-                        raise ValueError("respuesta_grande")
-                    datos.extend(bloque)
-        ogg, segundos = await _convertir(bytes(datos), tope)
+        modelo = os.getenv("NEA_VOZ_MODELO", "eleven_flash_v2_5")
+        voz = os.environ["NEA_VOZ_ID"]
+        credencial = os.environ["ELEVENLABS_API_KEY"]
+        partes = []
+        restante = MAX_FUENTE_BYTES
+        async with asyncio.timeout(timeout):
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as cliente:
+                for segmento in _segmentos(texto, LIMITES_MODELO.get(modelo, len(texto))):
+                    async with cliente.stream(
+                        "POST", f"https://api.elevenlabs.io/v1/text-to-speech/{voz}",
+                        params={"output_format": "mp3_44100_64"},
+                        headers={"xi-api-key": credencial, "accept": "audio/mpeg"},
+                        json={"text": segmento, "language_code": "es", "model_id": modelo},
+                    ) as respuesta:
+                        if respuesta.status_code != 200:
+                            logger.info("voz_fallback proveedor_http=%s", respuesta.status_code)
+                            return None
+                        creditos = respuesta.headers.get("character-cost", "")
+                        if creditos.isascii() and creditos.isdecimal() and int(creditos) > 0:
+                            await cuenta.medir_sintesis("sintesis_creditos_proveedor", int(creditos))
+                        datos = bytearray()
+                        async for bloque in respuesta.aiter_bytes():
+                            restante -= len(bloque)
+                            if restante < 0:
+                                raise ValueError("respuesta_grande")
+                            datos.extend(bloque)
+                        partes.append(bytes(datos))
+            ogg, segundos = await _convertir(partes)
         await cuenta.medir_sintesis("voz_segundos_generados", segundos)
+        await cuenta.reservar("voz_segundos", segundos)
         return ogg
     except (OSError, ValueError, KeyError, IndexError, ConsumoBloqueado, httpx.HTTPError, TimeoutError) as exc:
         logger.info("voz_fallback etapa=%s", type(exc).__name__)

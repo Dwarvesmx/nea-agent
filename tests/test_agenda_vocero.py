@@ -8,14 +8,17 @@ silencio contra un Vocero actual.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 
 import httpx
 import pytest
 
 from app.crm import AgendaUnavailable, CrmClient
-from app.state import OfferedSlot
+from app.state import InboundMessage, OfferedSlot
+from app.llm import LlmReply, ToolCall
 from app.tools import AGENDA_TOOLS, ToolRuntime, tool_schemas
-from tests.conftest import CRM_CONV_ID, CRM_URL, IDENTITY, make_ctx
+from app.turn import _Turno, run_turn
+from tests.conftest import CRM_CONV_ID, CRM_URL, IDENTITY, make_ctx, mock_crm_basics
 
 SLOT_ISO = "2026-07-20T16:00:00Z"
 SLOT_DT = datetime(2026, 7, 20, 16, 0, tzinfo=timezone.utc)
@@ -102,6 +105,49 @@ async def test_slot_no_ofrecido_resincroniza_con_lo_que_dice_el_crm(
         datetime(2026, 7, 21, 17, 0, tzinfo=timezone.utc)
     ]
     assert runtime.booked is False
+
+
+async def test_http_sin_recibo_no_confirma_ni_descarta_el_horario(runtime_y_ctx, respx_mock):
+    runtime, ctx, conv = runtime_y_ctx
+    respx_mock.post(f"{CRM_URL}/api/bot/bookings").respond(201, json={"label": "lunes a las diez"})
+    respuesta = await runtime.execute("book_session", {"start_utc": SLOT_ISO, "dia_confirmado": "me acomoda esa hora"})
+    assert respuesta == {"ok": False, "error": "reserva_sin_recibo"}
+    assert not runtime.booked and runtime.booking_confirmation is None
+    assert await ctx.store.get_offered_slots(conv.id)
+
+
+@pytest.mark.parametrize(("reserva", "audio", "mixta"), [(False, False, False), (True, False, False), (True, True, True)])
+async def test_turno_no_confirma_oferta_sin_operacion(runtime_y_ctx, respx_mock, monkeypatch, reserva, audio, mixta):
+    _, ctx, conv = runtime_y_ctx
+    monkeypatch.setenv("NEA_COMERCIAL_V1_ENABLED", "true")
+    await ctx.store.update_conversation(conv.id, crm_conversation_id=CRM_CONV_ID)
+    rutas = mock_crm_basics(respx_mock)
+    respx_mock.get(f"{CRM_URL}/api/bot/availability").respond(200, json={"slots": []})
+    respx_mock.get(f"{CRM_URL}/api/bot/comercial").respond(200, json={"cotizaciones": []})
+    booking = respx_mock.post(f"{CRM_URL}/api/bot/bookings").respond(201, json={"bookingId": "bk-real-dev"})
+    if mixta:
+        from unittest.mock import AsyncMock
+        monkeypatch.setenv("NEA_DURABLE_RESPONSE_IDS", "true")
+        monkeypatch.setattr("app.turn.voz.disponible", lambda: True)
+        monkeypatch.setattr("app.turn.voz.sintetizar", AsyncMock(return_value=b"nota-ficticia"))
+    ctx.llm.replies = ([LlmReply(content=None, tool_calls=[ToolCall(id="reserva",name="book_session",
+        arguments={"start_utc":SLOT_ISO,"dia_confirmado":"Esa hora me acomoda"})])] if reserva else []) + [
+        LlmReply(content="AGENDA: gestionar\n"+("ENTREGA: mixta\n" if mixta else "")+"Tu cita quedó confirmada.")]
+    if audio:
+        from unittest.mock import AsyncMock
+        from app.media import MediaPart
+        monkeypatch.setattr("app.turn.media.describe_item", AsyncMock(return_value=MediaPart(
+            text="Esa hora me acomoda",audio_transcrito=True)))
+    await run_turn(ctx, IDENTITY, [InboundMessage(wa_message_id="wamid.agenda", identity=IDENTITY,
+        type="audio" if audio else "text", channel="whatsapp", media_id="zernio.agenda.audio" if audio else None,
+        text=None if audio else "Esa hora me acomoda")],
+        _Turno(crm_conversation_id=CRM_CONV_ID, dispatch_id="agenda-prueba"))
+    salida = json.loads(rutas["messages"].calls.last.request.content)
+    texto = salida["text"]
+    assert booking.call_count == int(reserva)
+    assert ("quedó confirmada" if reserva else "Todavía no tengo una cita confirmada") in texto
+    assert bool(salida.get("notaOgg")) == mixta
+    assert bool(salida.get("notaConTexto")) == mixta
 
 
 async def test_slot_no_ofrecido_sin_alternativas_manda_a_re_ofrecer(

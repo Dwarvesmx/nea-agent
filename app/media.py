@@ -56,6 +56,7 @@ class MediaPart:
     image_data_uri: str | None = None
     scan_pages: tuple[str, ...] = ()
     contenido_extraido: bool = False
+    audio_transcrito: bool = False
 
 
 def _caption_line(msg: InboundMessage, junto_a: str) -> str:
@@ -102,7 +103,8 @@ async def _audio(ctx: AppContext, msg: InboundMessage) -> MediaPart:
         data, mime_clean, filename=f"nota-de-voz.{ext}"
     )
     kind = "Nota de voz" if msg.media_voice else "Audio"
-    return MediaPart(text=f"[{kind} del lead, transcrita]: {transcript[:PDF_MAX_CHARS]}")
+    return MediaPart(text=f"[{kind} del lead, transcrita]: {transcript[:PDF_MAX_CHARS]}",
+                     audio_transcrito=bool(transcript.strip()))
 
 
 class AudioDemasiadoLargo(ValueError):
