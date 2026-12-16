@@ -9,7 +9,7 @@ import pytest
 
 from app.main import create_app
 from app.dispatch_worker import drain_one
-from app.media import _pdf_text
+from app.media import Documento
 from tests.conftest import make_ctx, make_settings
 
 
@@ -126,5 +126,7 @@ async def test_pdf_parser_isolated_valid_and_corrupt():
     pdf.add_blank_page(width=72, height=72)
     buf = io.BytesIO()
     pdf.write(buf)
-    assert await _pdf_text(buf.getvalue()) == ""
-    assert await _pdf_text(b"not a pdf") is None
+    pagina, _ = await Documento("vacío.pdf", buf.getvalue(), "pdf").leer(1, 1, 8192)
+    assert pagina["texto"] == ""
+    with pytest.raises(ValueError):
+        await Documento("inválido.pdf", b"not a pdf", "pdf").leer(1, 0, 8192)

@@ -287,12 +287,12 @@ class CrmClient:
         data: dict[str, Any] = resp.json()
         return data
 
-    async def search_knowledge(self, query: str) -> list[dict[str, Any]]:
-        resp = await self._request("POST", "/api/bot/knowledge", json={"query":query[:500]})
+    async def search_knowledge(self, query: str, offset: int = 0) -> list[dict[str, Any]]:
+        resp = await self._request("POST", "/api/bot/knowledge", json={"query":query[:500], "offset": offset})
         if resp.status_code != 200:
             raise CrmError(f"knowledge devolvió {resp.status_code}")
         data = resp.json()
-        return [item for item in data.get("chunks", [])[:6] if isinstance(item, dict) and isinstance(item.get("text"), str)]
+        return [item for item in data.get("chunks", []) if isinstance(item, dict) and isinstance(item.get("text"), str)]
 
     async def send_message(self, conversation_id: str, text: str, *, dispatch_id: str = "", response_id: str = "", handoff_reason: str = "", nota_ogg: str = "", nota_con_texto: bool = False) -> dict[str, Any]:
         resp = await self._request(
@@ -515,6 +515,12 @@ class CrmClient:
         if resp.status_code != 200:
             raise CrmError(f"reset devolvió {resp.status_code}")
 
+    async def documentos_conversacion(self, conversation_id: str, desde: int) -> dict:
+        resp = await self._request("GET", f"{self.media_path}zernio.{conversation_id}", params={"offset": desde})
+        if resp.status_code != 200:
+            raise CrmError(f"documentos devolvió {resp.status_code}")
+        return resp.json()
+
     async def get_media(self, media_id: str) -> tuple[bytes, str]:
         """Descarga un binario de Meta A TRAVÉS del CRM (el token vive allá).
 
@@ -525,7 +531,8 @@ class CrmClient:
                 if resp.status_code != 200:
                     raise CrmError(f"media devolvió {resp.status_code}")
                 mime = resp.headers.get("content-type") or "application/octet-stream"
-                limit = (20 if media_id.startswith("zernio.") and mime.split(";")[0] == "application/pdf" else 16) * 1024 * 1024
+                kind = mime.split(";", 1)[0]
+                limit = 16 * 1024 * 1024 if kind.startswith("audio/") else (100_000_000 if media_id.startswith("zernio.") else 100 * 1024 * 1024)
                 data = bytearray()
                 async for chunk in resp.aiter_bytes():
                     if len(data) + len(chunk) > limit:

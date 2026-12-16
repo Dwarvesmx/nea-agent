@@ -1,5 +1,6 @@
 """Untrusted PDF parser entrypoint. Runs only in a disposable subprocess."""
-import io
+import json
+from pathlib import Path
 import sys
 
 
@@ -12,19 +13,19 @@ def main() -> None:
         resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     from pypdf import PdfReader
 
-    data = sys.stdin.buffer.read(16 * 1024 * 1024 + 1)
-    if len(data) > 16 * 1024 * 1024:
-        raise ValueError("PDF exceeds limit")
-    reader = PdfReader(io.BytesIO(data))
-    chunks: list[str] = []
-    remaining = 8000
-    for index, page in enumerate(reader.pages):
-        if index >= 10 or remaining <= 0:
-            break
-        text = (page.extract_text() or "")[:remaining]
-        chunks.append(text)
-        remaining -= len(text) + 1
-    sys.stdout.buffer.write("\n".join(chunks).encode("utf-8")[:32000])
+    path, number = sys.argv[1:]
+    with Path(path).open("rb") as source:
+        output = leer_pagina(PdfReader(source, strict=False), int(number))
+    sys.stdout.buffer.write(json.dumps(output, ensure_ascii=False).encode("utf-8"))
+
+
+def leer_pagina(reader, page: int) -> dict:
+    total = len(reader.pages)
+    if page < 1 or page > total:
+        output = {"paginas": total, "pagina": page, "fuera_de_rango": True}
+    else:
+        output = {"paginas": total, "pagina": page, "texto": reader.pages[page - 1].extract_text() or ""}
+    return output
 
 
 if __name__ == "__main__":
