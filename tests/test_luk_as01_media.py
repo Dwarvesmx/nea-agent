@@ -43,12 +43,12 @@ async def test_nota_zernio_convierte_ogg_y_conserva_transcripcion():
 @pytest.mark.skipif(not which("ffmpeg"), reason="El circuito de audio requiere FFmpeg")
 @pytest.mark.parametrize("duracion,segmentos", [(181, 1), (600, 2)])
 async def test_nota_extensa_conserva_muestras_y_orden(duracion, segmentos):
-    from app.media import segmentos_nota_zernio
+    from app.media import segmentos_audio
     ogg = run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
                "-t", str(duracion), "-c:a", "libopus", "-f", "ogg", "pipe:1"],
               capture_output=True, check=True, timeout=20).stdout
     frames = []
-    async for segmento in segmentos_nota_zernio(ogg):
+    async for segmento in segmentos_audio(ogg):
         with wave.open(BytesIO(segmento), "rb") as audio:
             frames.append(audio.getnframes())
     assert len(frames) == segmentos
@@ -122,7 +122,7 @@ async def test_interrupcion_audio_conserva_tramo_acreditado(monkeypatch):
     async def sintetico(_, mime):
         yield b"primero"
         yield b"segundo"
-    monkeypatch.setattr("app.media.segmentos_nota_zernio", sintetico)
+    monkeypatch.setattr("app.media.segmentos_audio", sintetico)
     ctx = SimpleNamespace(crm=SimpleNamespace(get_media=AsyncMock(return_value=(b"OggSOpusHead", "audio/ogg"))),
                           llm=SimpleNamespace(transcribe=AsyncMock(side_effect=["La solicitud inicial", LlmExhausted("interrumpida")])))
     mensaje = InboundMessage(wa_message_id="fixture", identity="fixture", type="audio", media_id="zernio.cv_fixture.msg_fixture")
@@ -145,13 +145,14 @@ async def test_xlsx_mayor_a_10_mib_recupera_ultima_hoja_y_celda():
 
 
 @pytest.mark.skipif(not which("ffmpeg"), reason="El circuito de audio requiere FFmpeg")
-async def test_mp3_documentado_por_whatsapp_utiliza_el_mismo_procesamiento():
+@pytest.mark.parametrize("media_id", ["zernio.cv_fixture.msg_fixture", "graph_fixture"])
+async def test_mp3_documentado_por_whatsapp_utiliza_el_mismo_procesamiento(media_id):
     mp3 = run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=duration=0.2",
                "-f", "mp3", "pipe:1"], capture_output=True, check=True, timeout=8).stdout
     transcribir = AsyncMock(return_value="Consulta recibida por audio.")
     ctx = SimpleNamespace(crm=SimpleNamespace(get_media=AsyncMock(return_value=(mp3, "audio/mpeg"))),
                           llm=SimpleNamespace(transcribe=transcribir))
-    msg = InboundMessage(wa_message_id="fixture", identity="fixture", type="audio", media_id="zernio.cv_fixture.msg_fixture")
+    msg = InboundMessage(wa_message_id="fixture", identity="fixture", type="audio", media_id=media_id)
     result = await describe_item(ctx, msg)
     assert result.audio_transcrito
     assert transcribir.await_args.args[1] == "audio/wav"

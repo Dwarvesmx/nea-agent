@@ -37,10 +37,12 @@ MAX_MEDIA_BYTES = 16 * 1024 * 1024  # límite de adjuntos de la Cloud API
 MAX_DOCUMENT_BYTES = 100_000_000  # límite de transporte documental
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
-_AUDIO_EXT = {
+_FORMATOS_AUDIO = {
     "audio/ogg": "ogg",
+    "audio/opus": "ogg",
     "audio/mpeg": "mp3",
-    "audio/mp4": "m4a",
+    "audio/mp4": "mov",
+    "audio/x-m4a": "mov",
     "audio/aac": "aac",
     "audio/amr": "amr",
     "audio/wav": "wav",
@@ -90,20 +92,18 @@ async def _audio(ctx: AppContext, msg: InboundMessage) -> MediaPart:
     if len(data) > MAX_MEDIA_BYTES:
         return _honest_failure(msg)
     mime_clean = (mime or msg.media_mime or "audio/ogg").split(";")[0].strip()
-    local = msg.media_id.startswith("zernio.")
-    if local and (mime_clean not in _AUDIO_EXT or
-                  (mime_clean == "audio/ogg" and (not data.startswith(b"OggS") or b"OpusHead" not in data[:64]))):
+    if mime_clean not in _FORMATOS_AUDIO:
         return _honest_failure(msg)
-    ext = _AUDIO_EXT.get(mime_clean, "ogg")
+    if msg.media_id.startswith("zernio.") and mime_clean == "audio/ogg" and (
+        not data.startswith(b"OggS") or b"OpusHead" not in data[:64]
+    ):
+        return _honest_failure(msg)
     segmentos = []
     parcial = False
     try:
-        if local:
-            async with aclosing(segmentos_nota_zernio(data, mime_clean)) as audio:
-                async for wav in audio:
-                    segmentos.append(await ctx.llm.transcribe(wav, "audio/wav", filename="nota-de-voz.wav"))
-        else:
-            segmentos.append(await ctx.llm.transcribe(data, mime_clean, filename=f"nota-de-voz.{ext}"))
+        async with aclosing(segmentos_audio(data, mime_clean)) as audio:
+            async for wav in audio:
+                segmentos.append(await ctx.llm.transcribe(wav, "audio/wav", filename="nota-de-voz.wav"))
     except (LlmExhausted, ConsumoBloqueado, OSError, TimeoutError, ValueError):
         if not segmentos:
             raise
@@ -120,9 +120,9 @@ async def _audio(ctx: AppContext, msg: InboundMessage) -> MediaPart:
 _PCM_BYTES = ((25_000_000 // 4 * 3 - 44) // 32_000) * 32_000
 
 
-async def segmentos_nota_zernio(data: bytes, mime: str = "audio/ogg") -> AsyncIterator[bytes]:
+async def segmentos_audio(data: bytes, mime: str = "audio/ogg") -> AsyncIterator[bytes]:
     """Decodifica una vez. Conserva orden sin acumular todo el PCM en memoria."""
-    formato = "mov" if mime == "audio/mp4" else _AUDIO_EXT[mime]
+    formato = _FORMATOS_AUDIO[mime]
     with TemporaryDirectory(prefix="lukas-audio-") as folder:
         if formato == "mov":
             path = Path(folder) / "source.mp4"
