@@ -135,7 +135,7 @@ async def segmentos_audio(data: bytes, mime: str = "audio/ogg") -> AsyncIterator
 
 
 async def _decodificar_audio(data: bytes, formato: str, path: Path | None) -> AsyncIterator[bytes]:
-    async with _pdf_slots:
+    async with _audio_slots:
         process = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe" if path else "pipe",
             "-f", formato, "-i", str(path) if path else "pipe:0", "-map", "0:a:0",
@@ -215,6 +215,9 @@ async def _imagen_recibida(ctx, msg, data, mime) -> MediaPart:
     )
 
 
+# Un decodificador de audio puede quedar pausado mientras responde el STT.
+# Sus cupos no deben consumir los del parser documental.
+_audio_slots = asyncio.Semaphore(2)
 _pdf_slots = asyncio.Semaphore(2)
 
 

@@ -156,3 +156,37 @@ async def test_mp3_documentado_por_whatsapp_utiliza_el_mismo_procesamiento(media
     result = await describe_item(ctx, msg)
     assert result.audio_transcrito
     assert transcribir.await_args.args[1] == "audio/wav"
+
+
+@pytest.mark.skipif(not which("ffmpeg"), reason="El circuito de concurrencia requiere FFmpeg")
+async def test_dos_transcripciones_en_espera_no_bloquean_el_parser_pdf():
+    import asyncio
+    from pypdf import PdfWriter
+    from app.media import Documento
+
+    ogg = run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc",
+               "-t", "0.2", "-c:a", "libopus", "-f", "ogg", "pipe:1"],
+              capture_output=True, check=True, timeout=8).stdout
+    entraron = asyncio.Queue()
+    continuar = asyncio.Event()
+    async def transcribir(*args, **kwargs):
+        await entraron.put(True)
+        await continuar.wait()
+        return "Listo"
+    ctx = SimpleNamespace(crm=SimpleNamespace(get_media=AsyncMock(return_value=(ogg, "audio/ogg"))),
+                          llm=SimpleNamespace(transcribe=transcribir))
+    msg = InboundMessage(wa_message_id="fixture", identity="fixture", type="audio", media_id="zernio.cv_fixture.msg_fixture")
+    tareas = [asyncio.create_task(describe_item(ctx, msg)) for _ in range(2)]
+    datos = BytesIO()
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=300, height=300)
+    pdf.write(datos)
+    try:
+        for _ in tareas:
+            await asyncio.wait_for(entraron.get(), timeout=5)
+        pagina, _ = await asyncio.wait_for(Documento("prueba.pdf", datos.getvalue(), "pdf").leer(1, 1, 8192), timeout=5)
+        assert pagina["pagina"] == 1
+    finally:
+        continuar.set()
+        resultados = await asyncio.gather(*tareas)
+    assert all(r.audio_transcrito for r in resultados)
