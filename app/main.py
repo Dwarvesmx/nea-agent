@@ -18,6 +18,7 @@ from typing import Any, AsyncIterator
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.admin_ejecutivo import router as admin_router
 from app.agenda import SondaDeAgenda
 from app.config import Settings
 from app.crm import CrmClient
@@ -288,6 +289,7 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
     # ya no se recibe, contesta 503 para que Meta reintente mientras quien
     # instala lo devuelve al CRM.
     app.include_router(dispatch_router)
+    app.include_router(admin_router)
     app.include_router(webhook_retirado_router)
 
     @app.get("/health")
