@@ -639,6 +639,8 @@ class ToolRuntime:
             if name == "reschedule_session":
                 return await self._reschedule_session(args)
             if name == "route_out":
+                if self._comercial.enabled:
+                    return {"ok": False, "error": "salida_no_aplicable_a_asesoria"}
                 return await self._route_out()
             if name == "handoff":
                 return self._handoff(args)

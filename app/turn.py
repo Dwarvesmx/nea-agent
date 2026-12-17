@@ -533,7 +533,9 @@ async def run_turn(
         )})
     if comercial_disponible:
         registrar_llm("perfil_comercial_turno", turno_hash=runtime.comercial_turno_hash(),
-                      huella_instrucciones=sha256((profile.instructions or "").encode()).hexdigest())
+                      huella_instrucciones=sha256((profile.instructions or "").encode()).hexdigest(),
+                      huella_escalamiento=sha256((profile.escalation_rules or "").encode()).hexdigest(),
+                      rol=profile.role)
     cuota_bloqueada = False
     try:
         final_text = None
@@ -896,6 +898,8 @@ async def _tool_loop(
                     ),
                     getattr(runtime, "_profile", None),
                 ) + runtime.demo_tools() + runtime.comercial_tools()
+            if runtime.comercial_tools():
+                disponibles = [t for t in disponibles if t["function"]["name"] != "route_out"]
             if conocimiento_disponible:
                 disponibles.append(BUSCAR_CONOCIMIENTO)
             if documentos or historial_documental:

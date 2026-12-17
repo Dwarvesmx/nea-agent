@@ -231,7 +231,7 @@ class ComercialTools:
         if self.actual:
             resumen = {k:self.actual.get(k) for k in ("cotizacionId", "folio", "proyecto", "version", "estado", "preguntaAvisoActual", "consentimiento")}
             messages.append({"role":"system","content":"Última gestión vinculada en Vocero. Es antecedente, no selección para este mensaje: "+json.dumps(resumen,ensure_ascii=False)})
-        if self._pide_orientacion_sin_consultar_cotizacion() and self.cotizaciones and not (datos.get("ecp") or {}).get("memoria"):
+        if self.cotizaciones and not (datos.get("ecp") or {}).get("memoria"):
             antecedentes = self._antecedentes_orientacion()
             if antecedentes:
                 messages.append({"role": "system", "content": (
@@ -535,8 +535,6 @@ class ComercialTools:
 
     def observaciones(self, text: str | None) -> list[str]:
         problemas=[]
-        if self._atribuye_enlace_clip_a_tramite(text):
-            problemas.append('Vocero no confirma un trámite administrativo para el enlace de Clip. Indica que el envío no está confirmado y evita prometer un envío futuro.')
         incorrectos=self.importes_no_confirmados(text or '')
         if incorrectos:
             presupuestos=self._presupuestos_acreditados()
@@ -559,8 +557,6 @@ class ComercialTools:
         if not text:
             return self.respaldo_consulta()
         entrada = unicodedata.normalize("NFKD", self.inbound_text or "").encode("ascii", "ignore").decode().lower()
-        if self._atribuye_enlace_clip_a_tramite(text):
-            return 'Todavía no tengo confirmación del envío del enlace de Clip.'
         # Última defensa: corrige solo afirmaciones operativas sin evidencia.
         # La reparación conversacional previa la hace el propio modelo.
         # Conserva exactamente los separadores originales (incluidos párrafos y
@@ -570,9 +566,19 @@ class ComercialTools:
         avisos_separados = len(avisos) > 1 and not (self.cotizacion_preparada or self.intento_cierre)
 
         for indice in range(0, len(partes), 2):
+            if not partes[indice].strip():
+                continue
             if avisos_separados and re.search(r"\b(?:aviso|permiso|autorizaci[oó]n|notificaci[oó]n)\b",partes[indice],re.I) and re.search(r"registr|confirm|autoriz|acredit|envi|solicit",partes[indice],re.I):
                 # El resultado de cada aviso se presenta desde su recibo, fuera del relato.
                 partes[indice] = ""
+                continue
+            if self._atribuye_enlace_clip_a_tramite(partes[indice]):
+                partes[indice] = "Todavía no tengo confirmación del envío del enlace de Clip."
+                # Una promesa anafórica inmediatamente posterior depende de
+                # la misma gestión, salvo que empiece otro párrafo.
+                if (indice + 2 < len(partes) and "\n" not in partes[indice + 1]
+                        and re.match(r"(?:en cuanto|cuando) se gener\w+\s*,?\s*(?:te |se )", partes[indice + 2], re.I)):
+                    partes[indice + 1:indice + 3] = ["", ""]
                 continue
             correccion = self._problema_operacion(partes[indice])
             if correccion == "El pago todavía no está confirmado." and entrada and not self.pedido and not self.clip_resultado and not re.search(r"\b(?:pag\w*|cobr\w*|clip|spei)\b", entrada):
@@ -755,13 +761,6 @@ class ComercialTools:
         if result.get('metodoPago') in {'tarjeta', 'oxxo', 'spei'}:
             self.clip_resultado['metodoPago'] = result['metodoPago']
         return {"ok": True, **self.clip_resultado}
-
-    def _pide_orientacion_sin_consultar_cotizacion(self) -> bool:
-        texto = unicodedata.normalize('NFKD', self.inbound_text or '').encode('ascii', 'ignore').decode().lower()
-        return bool(
-            re.search(r'\b(?:que recuerdas|retomar|que (?:opcion|servicio)[^.!?]{0,80}(?:recomiend\w*|tendria sentido)|comparar opciones|solo quiero informacion)\b', texto)
-            and not re.search(r'\b(?:cotizacion(?:es)?|folios?|propuestas?|acept\w*|contrat\w*|pag(?:os?|ar|ad[oa]s?)|cobr\w*|consentimiento|avis\w*)\b', texto)
-        )
 
     def _antecedentes_orientacion(self) -> list[dict]:
         def normalizar(texto: str) -> str:
