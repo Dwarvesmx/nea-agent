@@ -37,8 +37,8 @@ TOOL_SCHEMAS = [
            "properties":{"campo":{"type":"string","enum":_CAMPOS_ECP},"clase":{"type":"string","enum":_CLASES_ECP},
                          "valor":{"type":"string","maxLength":160,"description":"Solo necesario para datos que no son hechos literales."},"evidencia":{"type":"string","maxLength":160},
                          "proyecto":{"type":"string","maxLength":80}},"required":["campo","clase","evidencia"]}}},["datos"]),
-    _tool("comercial_consultar_interna","Consulta interna de solo lectura. Usa su referencia si el contexto la acredita, o busca por título o asunto. Aclara coincidencias múltiples. Una resolución informativa no autoriza precio ni aviso proactivo.",
-          {"consultaId":{"type":"string"},"proyecto":{"type":"string","maxLength":120},"tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]}},[]),
+    _tool("comercial_consultar_interna","Consulta interna de solo lectura. Usa su referencia si el contexto la acredita, o busca por título o asunto. Devuelve estado y novedades vigentes. Usa detalle=true cuando necesites el alcance original o la respuesta anterior. Aclara coincidencias múltiples. Una resolución informativa no autoriza precio ni aviso proactivo.",
+          {"consultaId":{"type":"string"},"proyecto":{"type":"string","maxLength":120},"detalle":{"type":"boolean"},"tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]}},[]),
     _tool("comercial_consulta_seguimiento","Registra la petición explícita de seguimiento por WhatsApp sobre una consulta administrativa existente. Usa el ID de comercial_consultar_interna. Si comercial_consulta_interna ya confirmó seguimientoSolicitado en este turno, el permiso ya quedó guardado. El recibo acredita el registro de la solicitud. No está programado el envío ni se autoriza una cotización.",
           {"consultaId":{"type":"string"}},["consultaId"]),
     _tool("comercial_catalogo", "Consulta productos, extras compatibles y condiciones. Indica IDs o una búsqueda por servicio para ver detalles; sin filtro devuelve un índice. Comunica las tarifas de catálogo separadas de la aprobación de una cotización o contratación.", {"ids":{"type":"array","items":{"type":"string"},"maxItems":8},"texto":{"type":"string","maxLength":120}}, []),
@@ -67,11 +67,12 @@ TOOL_SCHEMAS = [
 _ACCIONES_CONSULTA = {
     "evaluar":"comercial_consulta_interna",
     "retomar":"comercial_consultar_interna",
+    "historial":"comercial_consultar_interna",
     "autorizar_aviso":"comercial_consulta_seguimiento",
 }
 _CONSULTA = _tool(
     "comercial_consulta",
-    "Gestiona una excepción comercial. Usa evaluar si el cliente pide que el equipo revise algo o cuando para avanzar con una solución a medida haga falta una decisión interna. Una pregunta informativa sobre una característica opcional se responde con lo confirmado y lo que falta verificar. Si es decisiva y el cliente aún no pidió revisión, ofrece revisarla antes de abrirla. Retomar busca una consulta existente. Usa autorizar aviso con permiso explícito sobre una consulta existente, o evaluar con evidencia para registrar ambos juntos. No cotiza ni transfiere.",
+    "Gestiona una excepción comercial. Usa evaluar si el cliente pide revisar algo o una solución a medida necesita una decisión interna. Si una característica opcional es decisiva, ofrece revisarla antes de abrir la gestión. Usa retomar para comprobar el estado actual, cuándo cambió y qué sigue para esa gestión. Comunica lo que cambió desde el último contacto. Historial recupera el alcance original o la respuesta anterior cuando hagan falta. Usa autorizar aviso con permiso explícito sobre una consulta existente, o evaluar con evidencia para registrar ambos juntos. No cotiza ni transfiere.",
     {"operacion":{"type":"string","enum":list(_ACCIONES_CONSULTA)},
      "proyecto":{"type":"string","maxLength":120},"consultaId":{"type":"string"},
      "tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]},
@@ -630,7 +631,7 @@ class ComercialTools:
         consulta = self._con_evidencia_aviso(_CONSULTA) if self.evidencia_aviso_resolucion and not self.decisiones_contextuales else _CONSULTA
         operaciones = ["evaluar"]
         if self.consultas:
-            operaciones.append("retomar")
+            operaciones.extend(("retomar","historial"))
             if self.seguimiento_consultas and not self.decisiones_contextuales:
                 operaciones.append("autorizar_aviso")
         funcion = consulta["function"]
@@ -951,7 +952,12 @@ class ComercialTools:
             destino = _ACCIONES_CONSULTA.get(operacion) if isinstance(operacion,str) else None
             if destino is None:
                 return {"ok":False,"error":"argumentos_invalidos"}
-            return await self.execute(destino,{k:v for k,v in args.items() if k!="operacion"},tool_call_id)
+            entrada = {k:v for k,v in args.items() if k!="operacion"}
+            if operacion in {"retomar","historial"}:
+                # El alcance original nunca se incluye en un recibo de estado.
+                entrada.pop("consulta",None)
+                entrada["detalle"] = operacion=="historial"
+            return await self.execute(destino,entrada,tool_call_id)
         herramienta = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == name)
         if self.evidencia_aviso_resolucion:
             herramienta = self._con_evidencia_aviso(herramienta)
@@ -1013,7 +1019,7 @@ class ComercialTools:
                 normal = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode().lower()
                 return {"integracion" if p.startswith("integra") else p for p in re.findall(r"\b[a-z0-9]+\b", normal)}
 
-            candidatas = [c for c in self.consultas if not args.get("tipo") or args["tipo"]==c.get("tipo")]
+            candidatas = self.consultas
             if referencia is not None:
                 resultados=[c for c in candidatas if c.get("id")==referencia]
             else:
@@ -1026,13 +1032,25 @@ class ComercialTools:
                     resultados = [c for c in candidatas if len(tema & set(c.get("objeto") or [])) >= 2]
                     if not resultados:
                         resultados = [c for c in candidatas if len(tema & palabras(str(c.get("proyecto","")))) >= 2]
+            tipo_solicitado = args.get("tipo")
+            if referencia is None and tipo_solicitado:
+                del_tipo = [c for c in resultados if c.get("tipo")==tipo_solicitado]
+                if del_tipo:
+                    resultados = del_tipo
             if len(resultados) != 1:
                 opciones = [{"proyecto":c.get("proyecto"),"tipo":c.get("tipo"),"estado":c.get("estado")} for c in resultados[:5]]
                 return {"ok":False,"error":"seleccionar_consulta" if opciones else "consulta_no_encontrada","opciones":opciones}
             consulta = resultados[0]
             respuesta = consulta.get("respuesta")
+            detalle = args.get("detalle") is True
             datos = {k:consulta.get(k) for k in ("proyecto","estado","tipo","estadoAviso")}
-            if isinstance(consulta.get("consulta"),str):
+            if consulta.get("actualizadaEn"):
+                datos["actualizadaEn"] = consulta["actualizadaEn"]
+            if consulta.get("informacionNueva") is True:
+                datos["informacionNueva"] = True
+            if tipo_solicitado and consulta.get("tipo")!=tipo_solicitado:
+                datos["tipoSolicitadoSinCoincidencia"] = tipo_solicitado
+            if detalle and isinstance(consulta.get("consulta"),str):
                 datos["consulta"]=consulta["consulta"]
             if consulta.get("seguimientoSolicitado") is True:
                 datos["seguimientoSolicitado"] = True
@@ -1042,9 +1060,9 @@ class ComercialTools:
                 datos["consultaId"] = consulta["id"]
             if respuesta and consulta.get("estado") in {"resuelta","requiere_informacion"}:
                 datos["textoParaCliente"] = f"Sobre «{consulta['proyecto']}»: {respuesta}"
-            if respuesta and consulta.get("estado") in {"comunicada","en_revision"}:
+            if detalle and respuesta and consulta.get("estado") in {"comunicada","en_revision"}:
                 datos["respuestaAnterior"] = respuesta
-            if consulta.get("ampliaciones"):
+            if detalle and consulta.get("ampliaciones"):
                 datos["ampliaciones"]=consulta["ampliaciones"]
             return {"ok":True,"data":datos,"resultadoNegocio":"consulta_recuperada"}
         if name == "comercial_memoria" and not self.ecp_disponible:

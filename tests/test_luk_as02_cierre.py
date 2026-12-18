@@ -142,6 +142,11 @@ async def test_recupera_resolucion_por_proyecto_sin_repetir_una_comunicada():
     assert resultado["data"]["textoParaCliente"] == "Sobre «Perfumes artesanales»: Podemos revisar una pieza."
     otra = await runtime.execute("comercial_consultar_interna",{"proyecto":"perfumes tienda"},"c")
     assert "textoParaCliente" not in otra["data"]
+    por_precio = await runtime.execute("comercial_consulta",{
+        "operacion":"retomar","proyecto":"Perfumes artesanales","tipo":"precio",
+    },"precio")
+    assert por_precio["data"]["tipoSolicitadoSinCoincidencia"] == "precio"
+    assert por_precio["data"]["textoParaCliente"] == "Sobre «Perfumes artesanales»: Podemos revisar una pieza."
     reordenada = await runtime.execute("comercial_consultar_interna",{"proyecto":"Artesanales: publicidad de perfumes"},"d")
     assert reordenada["data"]["estado"] == "resuelta"
 

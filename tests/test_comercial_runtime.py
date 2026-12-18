@@ -79,7 +79,7 @@ async def test_ampliacion_con_material_usa_referencias_del_despacho_y_conserva_r
     crm = CrmClient("http://crm.test", "synthetic-commercial-key")
     respx_mock.get(url).respond(200, json={"continuidadConsultas": True, "consultas": [{
         "id": "folio", "proyecto": "Taller", "tipo": "alcance", "estado": "en_revision",
-        "respuesta": "Necesitamos el catálogo.", "informacionNueva": True,
+        "respuesta": "Necesitamos el catálogo.", "informacionNueva": True, "actualizadaEn": "2026-12-18T16:20:00.000Z",
     }]})
     guardar = respx_mock.post(url).respond(200, json={
         "consultaId": "folio", "estado": "en_revision", "resultadoNegocio": "consulta_ampliada",
@@ -89,7 +89,12 @@ async def test_ampliacion_con_material_usa_referencias_del_despacho_y_conserva_r
                            fragmentos=(("texto", "Aquí están los productos"), ("foto", "")),
                            materiales=(("foto", "image"),))
     await tools.execute("comercial_catalogo", {}, "contexto")
-    consultada = await tools.execute("comercial_consultar_interna", {"consultaId": "folio"}, "leer")
+    consultada = await tools.execute("comercial_consulta", {"operacion": "retomar", "consultaId": "folio"}, "estado")
+    assert consultada["data"]["estado"] == "en_revision"
+    assert consultada["data"]["informacionNueva"] is True
+    assert consultada["data"]["actualizadaEn"] == "2026-12-18T16:20:00.000Z"
+    assert "respuestaAnterior" not in consultada["data"]
+    consultada = await tools.execute("comercial_consulta", {"operacion": "historial", "consultaId": "folio"}, "leer")
     assert consultada["data"]["respuestaAnterior"] == "Necesitamos el catálogo."
     args = {"proyecto": "Taller", "tipo": "alcance", "consulta": "Entregó el catálogo.", "consultaId": "folio"}
     rechazado = await tools.execute("comercial_consulta_interna", {**args, "materiales": ["ajena"]}, "ajeno")
