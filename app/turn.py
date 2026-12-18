@@ -509,6 +509,7 @@ async def run_turn(
         comercial_fragmentos=tuple((m.wa_message_id,m.text) for m in inbound if m.wa_message_id and m.text),
         comercial_comprobantes=tuple(comprobantes),
         comercial_materiales=tuple(materiales_comerciales),
+        comercial_ultima_respuesta=next((m.created_at for m in reversed(history) if m.role == "assistant"), None) if comercial_disponible else None,
         adjunto_sin_peticion=bool(adjuntos_zernio and not audio_directo and not any((m.text or "").strip() for m in inbound)),
     )
     runtime.documentos_recibidos = documentos_recibidos

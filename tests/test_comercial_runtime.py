@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import httpx
 from app.tools import ToolRuntime
@@ -87,12 +88,14 @@ async def test_ampliacion_con_material_usa_referencias_del_despacho_y_conserva_r
     })
     tools = ComercialTools(crm, "conv", "despacho", "foto", enabled=True,
                            fragmentos=(("texto", "Aquí están los productos"), ("foto", "")),
-                           materiales=(("foto", "image"),))
+                           materiales=(("foto", "image"),),
+                           ultima_respuesta=datetime(2026,12,18,16,0,tzinfo=timezone.utc))
     await tools.execute("comercial_catalogo", {}, "contexto")
     consultada = await tools.execute("comercial_consulta", {"operacion": "retomar", "consultaId": "folio"}, "estado")
     assert consultada["data"]["estado"] == "en_revision"
     assert consultada["data"]["informacionNueva"] is True
     assert consultada["data"]["actualizadaEn"] == "2026-12-18T16:20:00.000Z"
+    assert consultada["data"]["actualizadaDespuesDeMiUltimaRespuesta"] is True
     assert "respuestaAnterior" not in consultada["data"]
     consultada = await tools.execute("comercial_consulta", {"operacion": "historial", "consultaId": "folio"}, "leer")
     assert consultada["data"]["respuestaAnterior"] == "Necesitamos el catálogo."

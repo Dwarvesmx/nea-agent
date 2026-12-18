@@ -13,7 +13,7 @@ from typing import Any
 import json
 import os
 from decimal import Decimal
-from datetime import timezone, tzinfo
+from datetime import datetime, timezone, tzinfo
 from app.cotizaciones import buscar_cotizaciones
 from app.formato import a_whatsapp
 from app.llm import registrar_llm
@@ -110,13 +110,15 @@ def presentacion_mxn(value: Any) -> Any:
 class ComercialTools:
     def __init__(self, crm: Any, conversation_id: str, dispatch_id: str, inbound_message_id: str, *, enabled: bool = False,
                  inbound_text: str | None = None, comprobantes: tuple[str, ...] = (), zona: tzinfo = timezone.utc,
-                 fragmentos: tuple[tuple[str,str], ...] = (), materiales: tuple[tuple[str,str], ...] = ()) -> None:
+                 fragmentos: tuple[tuple[str,str], ...] = (), materiales: tuple[tuple[str,str], ...] = (),
+                 ultima_respuesta: datetime | None = None) -> None:
         self.crm = crm
         self.conversation_id = conversation_id
         self.dispatch_id = dispatch_id
         self.inbound_message_id = inbound_message_id
         self.fragmentos = fragmentos
         self.materiales = dict(materiales)
+        self.ultima_respuesta = ultima_respuesta
         self.enabled = enabled
         self.aceptaciones: set[tuple[str, int]] = set()
         self.aceptaciones_del_turno: set[tuple[str, int]] = set()
@@ -1046,6 +1048,12 @@ class ComercialTools:
             datos = {k:consulta.get(k) for k in ("proyecto","estado","tipo","estadoAviso")}
             if consulta.get("actualizadaEn"):
                 datos["actualizadaEn"] = consulta["actualizadaEn"]
+                if self.ultima_respuesta:
+                    try:
+                        cambio = datetime.fromisoformat(consulta["actualizadaEn"].replace("Z","+00:00"))
+                        datos["actualizadaDespuesDeMiUltimaRespuesta"] = cambio > self.ultima_respuesta
+                    except (AttributeError, TypeError, ValueError):
+                        pass
             if consulta.get("informacionNueva") is True:
                 datos["informacionNueva"] = True
             if tipo_solicitado and consulta.get("tipo")!=tipo_solicitado:

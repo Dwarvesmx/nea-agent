@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from time import monotonic
@@ -143,6 +144,8 @@ async def conversacion(llm, modulo, caso, bitacora, *, contexto=False, cronologi
         if contexto:
             runtime = modulo.ComercialTools(CrmLectura(consulta), "hilo-lab", "turno-lab", "mensaje-lab",
                                             enabled=True, inbound_text=texto)
+            if cronologia and hasattr(runtime, "ultima_respuesta"):
+                runtime.ultima_respuesta = datetime(2026,12,18,14+i,0,tzinfo=timezone.utc)
             historial = list(mensajes)
             await runtime.iniciar(historial)
             if not any(c.get("id") == consulta["id"] for c in runtime.consultas):
@@ -186,7 +189,7 @@ async def main():
     contexto = cronologia or "--contexto" in sys.argv[1:]
     revalidar = contexto or "--revalidar" in sys.argv[1:]
     raiz = ROOT/"tmp/luk-as02-luna-cierre-novedad.json"
-    etapa = "-cronologia" if cronologia else "-contexto-verificado" if contexto else "-revalidado"
+    etapa = "-novedad-acreditada" if cronologia else "-contexto-verificado" if contexto else "-revalidado"
     archivo = raiz.with_stem(raiz.stem + etapa) if revalidar else raiz
     if archivo.exists():
         raise PresupuestoLaboratorio("Ya existe evidencia para esta etapa")
