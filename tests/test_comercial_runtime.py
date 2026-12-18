@@ -533,6 +533,21 @@ async def test_respuestas_incompletas_no_confirman_cotizacion_ni_consentimiento(
     assert 'aviso todavía no quedó confirmado' in t.respuesta_verificada('Ya registré tu aviso')
     await crm.aclose()
 
+def test_verificacion_conserva_revision_acreditada_que_excluye_cotizar():
+    from app.comercial_v1 import ComercialTools
+
+    runtime = ComercialTools(None, "hilo", "despacho", "entrada", enabled=True)
+    runtime.consulta_interna = {"consultaId": "revision", "resultadoNegocio": "consulta_registrada"}
+    salida = "Ya quedó registrada la revisión interna para Florería Dalia, sin cotización."
+    assert runtime.respuesta_verificada(salida) == salida
+    assert "propuesta todavía no quedó registrada" in runtime.respuesta_verificada(
+        salida + " La cotización quedó registrada."
+    )
+    assert "propuesta todavía no quedó registrada" in runtime.respuesta_verificada(
+        "Ya quedó registrada la cotización para ese proyecto."
+    )
+
+
 def test_importes_para_el_modelo_son_mxn_sin_alterar_centavos():
     from app.comercial_v1 import presentacion_mxn
     p=presentacion_mxn({'productos':[{'unico':249000,'mensual':None}],'descuento':199950,'ajusteUnico':-100})

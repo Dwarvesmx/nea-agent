@@ -16,15 +16,15 @@ from app.formato import a_whatsapp
 from app.profile import BusinessProfile
 from app.prompt import build_system_prompt
 from app.state import Conversation
-from aceptacion_luna_novedad import CrmLectura, MedidorPiloto
+from aceptacion_luna_novedad import CrmLectura
 from comercial_asesor_modelo_real import ModeloObservado, ROOT
-from presupuesto_luk_as02 import BASE, LimiteOpenRouter, PresupuestoLaboratorio
+from presupuesto_luk_as02 import (ANCLA_ACEPTACION_SOL, BASE, TOPE_ACEPTACION_SOL,
+                                  LimiteOpenRouter, MedidorPiloto, PresupuestoLaboratorio)
 
 MODELO = "openai/gpt-6.2-sol"
 ESFUERZO = "medium"
 PROVEEDOR = "openai"
 MAX_SALIDA = 1536
-ANCLA = 900  # Primera reserva posterior a este ID corresponde al tramo de USD 0.10.
 CASOS = {
     "avance": (
         "Taller agrícola", "Ordenar servicios por temporada, ubicar maquinaria y asignar llamadas perdidas.",
@@ -35,6 +35,16 @@ CASOS = {
         "Reparación de bicicletas", "Organizar reparaciones y confirmaciones de entrega sin registrar dos veces.",
         "ModoNext puede revisar un ejemplo de orden de servicio y quién confirma la entrega.",
         "Me urge no duplicar trabajo. Explícame cómo repartiríamos las tareas; todavía no quiero contratar.",
+    ),
+    "continuidad": (
+        "Encuadernación Río", "Las solicitudes de reparación de libros se pierden entre mensajes.",
+        "Podemos revisar una solicitud ficticia y sugerir el reparto de trabajo. Falta confirmar si el canal puede automatizarse.",
+        "Qué bueno que ya lo vieron. ¿Qué hago primero? Ando entre pedidos. Lo de las clases de encuadernación es otro proyecto.",
+    ),
+    "delegacion": (
+        "Tintorería Brisa", "Quedan prendas listas varios días porque se pierde el aviso de recogida.",
+        "ModoNext puede preparar una muestra de aviso de recogida con un ejemplo sin datos personales. La automatización y el precio siguen por evaluar.",
+        "La otra agencia acabó dejándome todo a mí. ¿Qué me tocaría hacer hoy y de qué se encargan ustedes? Dime en corto, porfa. Lo de la sucursal norte es aparte.",
     ),
 }
 
@@ -47,9 +57,14 @@ async def preparar(caso):
     mensajes = [{"role": "system", "content": sistema}, {"role": "user", "content": alcance},
                 {"role": "assistant", "content": "La revisión quedó registrada y sigue en curso."},
                 {"role": "user", "content": pregunta}]
+    memoria = []
+    if caso == "continuidad":
+        presupuesto = "Tengo $1,750 MXN para iniciar; solo subiría si disminuye el tiempo que paso contestando."
+        mensajes.insert(2, {"role": "user", "content": presupuesto})
+        memoria = [{"campo": "presupuesto", "clase": "hecho_cliente", "valor": presupuesto, "proyecto": proyecto}]
     consulta = {"id": "consulta-lab", "proyecto": proyecto, "tipo": "alcance", "consulta": alcance, "estado": "resuelta",
                 "respuesta": resolucion, "actualizadaEn": "2026-12-18T15:35:00.000Z"}
-    runtime = ComercialTools(CrmLectura(consulta), "hilo-lab", "turno-lab", "mensaje-lab", enabled=True,
+    runtime = ComercialTools(CrmLectura(consulta, memoria), "hilo-lab", "turno-lab", "mensaje-lab", enabled=True,
                              inbound_text=pregunta, ultima_respuesta=datetime(2026, 12, 18, 14, tzinfo=timezone.utc))
     await runtime.iniciar(mensajes)
     recibo = await runtime.execute("comercial_consulta", {"operacion": "retomar", "consultaId": consulta["id"]}, "estado")
@@ -74,8 +89,8 @@ async def main():
     clave = config["LLM_TEST_API_KEY"].strip().strip("'").strip('"')
     if not clave or clave == config.get("LLM_API_KEY", "").strip().strip("'").strip('"'):
         raise PresupuestoLaboratorio("Se requiere la credencial exclusiva del laboratorio")
-    limite = LimiteOpenRouter(clave, PROVEEDOR, libro, MODELO, limites=(MAX_SALIDA, MAX_SALIDA))
-    limite.medidor = MedidorPiloto(libro, ANCLA)
+    limite = LimiteOpenRouter(clave, PROVEEDOR, libro, MODELO, limites=(MAX_SALIDA, MAX_SALIDA), esfuerzo=ESFUERZO)
+    limite.medidor = MedidorPiloto(libro, ANCLA_ACEPTACION_SOL, TOPE_ACEPTACION_SOL)
     llm = None
     cota = None
 

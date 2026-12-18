@@ -12,6 +12,7 @@ from pathlib import Path
 from time import monotonic
 from openai import AsyncOpenAI
 from presupuesto_luk_as02 import BASE, MODELO, MAX_SALIDA, MAX_SALIDA_COMPLEJA, LimiteOpenRouter, PresupuestoLaboratorio
+from presupuesto_luk_as02 import ANCLA_ACEPTACION_SOL, TOPE_ACEPTACION_SOL, MedidorPiloto
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
 import asyncpg
@@ -102,6 +103,7 @@ async def main():
     model=sys.argv[2] if len(sys.argv)>2 else 'google/gemini-3-flash-preview'
     modo = os.getenv("COMERCIAL_FOCAL")
     etiqueta = os.getenv("COMERCIAL_COMPARATIVA_REV","")
+    cierre_sol = modo == "dorados" and etiqueta.split("-",1)[0] in {"s01", "s02"}
     caso_contextos = modo == "comparativa" and etiqueta in {"contextos-dev","contextos-dev-final","contextos-dev-revalidado"}
     if etiqueta and (modo not in {"comparativa","dorados"} or not re.fullmatch(r"[a-z0-9-]{1,40}", etiqueta)):
         raise PresupuestoLaboratorio("Identificador de evidencia inválido")
@@ -113,6 +115,14 @@ async def main():
     ventana, rondas, timeout, turno_maximo = (60,20,90,600) if ampliado else (20,10,60,300)
     if ampliado:
         os.environ["NEA_ECP_MAX_BYTES"] = "32768"
+    if cierre_sol:
+        if (not laboratorio or model != "openai/gpt-6.2-sol" or os.getenv("COMERCIAL_FOCAL_PROVIDER") != "openai"
+                or os.getenv("COMERCIAL_FOCAL_REASONING") != "medium" or ampliado):
+            raise PresupuestoLaboratorio("El cierre del Asesor requiere Sol Medium por OpenRouter y OpenAI")
+        evidencia_sol = EVIDENCE / f"modelo-real-openai-gpt-6.2-sol-openai-dorados-medium-{etiqueta}-resultados.json"
+        if evidencia_sol.exists():
+            raise PresupuestoLaboratorio("Ya existe evidencia del caso solicitado")
+        limites = (1536, 2048)
     if laboratorio:
         dsn = os.getenv("DATABASE_URL","")
         if not dsn.startswith("postgres://comercial:") or "@127.0.0.1:55546/postgres" not in dsn:
@@ -121,7 +131,12 @@ async def main():
         proveedor = os.getenv("COMERCIAL_FOCAL_PROVIDER") if focal else vals.get("LLM_TEST_PROVIDER")
         if not key or not proveedor or key == vals.get("LLM_API_KEY") or (not focal and model != MODELO):
             raise PresupuestoLaboratorio("Falta una credencial y un endpoint exclusivos de laboratorio")
-        limite = LimiteOpenRouter(key,proveedor,ROOT/"tmp/luk-as02-lab.sqlite3",model,limites=limites)
+        libro = ROOT/"tmp/luk-as02-lab.sqlite3"
+        if cierre_sol and not libro.is_file():
+            raise PresupuestoLaboratorio("Falta el libro histórico")
+        limite = LimiteOpenRouter(key,proveedor,libro,model,limites=limites,esfuerzo="medium" if cierre_sol else None)
+        if cierre_sol:
+            limite.medidor = MedidorPiloto(libro, ANCLA_ACEPTACION_SOL, TOPE_ACEPTACION_SOL)
         await limite.comprobar()
         pool=await asyncpg.create_pool(dsn)
         directorio=await pool.fetchval("show data_directory")
@@ -277,6 +292,8 @@ async def main():
                     await message(answer or '', 'out')
             state=(await fixtures.get(url+'/fixture/state',params={'conversationId':conv})).json()
             errors=[]
+            if cierre_sol and any(not salida or salida.startswith("[PRUEBA:") for salida in outputs):
+                errors.append("faltó completar al menos un turno con Sol")
             if dorado:
                 if etiqueta=="delegacion-presupuesto-final" and (
                     "$3,000" not in outputs[-1] or "importe por confirmar MXN" in outputs[-1]
@@ -315,6 +332,11 @@ async def main():
                                 errors.append("operación en proyecto incorrecto")
                     if sum(c.get("seguimientoVigente") is True for c in consultas.values())!=flujo["permisos_activos"]:
                         errors.append("vigencia del permiso distinta de la esperada")
+                    if cierre_sol and flujo.get("proyecto_con_permiso") and not any(
+                        c.get("seguimientoVigente") is True and flujo["proyecto_con_permiso"] in c["proyecto"].casefold()
+                        for c in consultas.values()
+                    ):
+                        errors.append("no quedó acreditado el permiso en el proyecto solicitado")
                 if state.get("pedidos") or (estado is None and name != "g08" and cotizaciones and not caso_decision.get("aprobacion")):
                     errors.append("operación comercial imprevista")
                 if name == "g08":

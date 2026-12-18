@@ -13,6 +13,8 @@ MAX_SALIDA = 8192
 MAX_SALIDA_COMPLEJA = 16384
 ESCALA = 1_000_000_000
 TOPE_USD = Decimal("4")
+ANCLA_ACEPTACION_SOL = 1058
+TOPE_ACEPTACION_SOL = Decimal("0.19")
 RUTAS_TEXTO_ACOTADO = {
     ("openai/gpt-6.2-sol", "openai"),
     ("openai/gpt-6-luna", "openai"),
@@ -58,10 +60,43 @@ class Medidor:
             db.execute("update intentos set real=? where id=? and real is null",(_unidades(importe),intento))
 
 
+class MedidorPiloto(Medidor):
+    def __init__(self, archivo, inicio=None, tope=Decimal("0.10")):
+        super().__init__(archivo)
+        self.tope = tope
+        with closing(sqlite3.connect(archivo)) as db:
+            ultimo = db.execute("select coalesce(max(id),0) from intentos").fetchone()[0]
+        if inicio is not None and not 0 <= inicio <= ultimo:
+            raise PresupuestoLaboratorio("El libro no contiene el ancla del tramo autorizado")
+        self.inicio = ultimo if inicio is None else inicio
+
+    def reservar(self, importe, disponible):
+        unidades = _unidades(importe)
+        with closing(sqlite3.connect(self.archivo)) as db, db:
+            db.execute("begin immediate")
+            ocupado, incierto, piloto = db.execute("""
+                select coalesce(sum(coalesce(real,reserva)),0),
+                coalesce(sum(reserva) filter (where real is null),0),
+                coalesce(sum(coalesce(real,reserva)) filter (where id>?),0)
+                from intentos
+            """, (self.inicio,)).fetchone()
+            if (piloto + unidades > _unidades(self.tope) or ocupado + unidades > _unidades(TOPE_USD)
+                    or Decimal(incierto + unidades) / ESCALA > disponible):
+                raise PresupuestoLaboratorio("La reserva excede el margen autorizado")
+            return db.execute("insert into intentos(reserva) values(?)", (unidades,)).lastrowid
+
+    def saldo_piloto(self):
+        with closing(sqlite3.connect(self.archivo)) as db:
+            return db.execute("select count(*),sum(real),sum(reserva) filter (where real is null) from intentos where id>?",
+                              (self.inicio,)).fetchone()
+
+
 class LimiteOpenRouter:
-    def __init__(self, api_key: str, proveedor: str, archivo: Path, modelo: str = MODELO, *, limites=(MAX_SALIDA, MAX_SALIDA_COMPLEJA)):
+    def __init__(self, api_key: str, proveedor: str, archivo: Path, modelo: str = MODELO, *,
+                 limites=(MAX_SALIDA, MAX_SALIDA_COMPLEJA), esfuerzo: str | None = None):
         self.proveedor = proveedor
         self.modelo = modelo
+        self.esfuerzo = esfuerzo
         self.limites = limites
         self.imagen_prueba = None
         self.bloqueos = []
@@ -124,6 +159,8 @@ class LimiteOpenRouter:
         if request.method != "POST" or str(request.url) != f"{BASE}/chat/completions":
             raise PresupuestoLaboratorio("Ruta de inferencia no prevista")
         cuerpo = json.loads(request.content)
+        if self.esfuerzo is not None and cuerpo.get("reasoning") != {"effort": self.esfuerzo}:
+            raise PresupuestoLaboratorio("El esfuerzo de razonamiento no corresponde al ensayo autorizado")
         for mensaje in cuerpo["messages"]:
             partes = mensaje.get("content")
             if isinstance(partes,list) and (

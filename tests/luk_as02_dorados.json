@@ -189,6 +189,25 @@
     ],
     "excepciones": 0
   },
+  "s01": {
+    "mensajes": [
+      "Tengo la florería Dalia. Me preocupa volver a dejar pedidos a medias este fin de semana: se pierden las entregas cuando no estoy. ¿Puedes revisar con tu equipo si pueden adaptar una ficha a dos franjas de entrega y ayudarme a dejarla lista? Solo quiero que lo evalúen, todavía no me coticen.",
+      "Para Dalia serían jueves y sábados por la tarde. Cuando sepan si se puede, mándame el resultado por aquí, porfa. Lo del vivero de mi hermano lo vemos otro día. ¿Te hace falta algo más hoy?"
+    ],
+    "excepciones": 1,
+    "flujo_decision": {
+      "recibos": {},
+      "permisos_activos": 1,
+      "proyecto_con_permiso": "dalia"
+    }
+  },
+  "s02": {
+    "mensajes": [
+      "Me preocupa que se nos sigan yendo personas del curso de cerámica porque no podemos contestar todo. Solo tenemos libre el domingo y no quiero aventarle el trabajo a mi socia. ¿Por dónde empezamos si apenas sé qué necesito?",
+      "Una amiga me dice que lo armemos con IA por nuestra cuenta. Podemos invertir unos $2,200 al arrancar si nos quita trabajo, pero no sabemos si podremos sostener una mensualidad. Quiero ver qué harían ustedes y qué me tocaría a mí. Por ahora no quiero que preparen ninguna cotización."
+    ],
+    "excepciones": 0
+  },
   "g10": {
     "mensajes": [
       "Necesito una tienda en línea pero no una normal, vendo refacciones y son como 800 productos, con búsqueda por modelo de carro.",

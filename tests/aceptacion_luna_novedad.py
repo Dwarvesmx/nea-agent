@@ -2,12 +2,9 @@
 import asyncio
 import json
 import os
-import sqlite3
 import subprocess
 import sys
-from contextlib import closing
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 from time import monotonic
 from types import ModuleType
@@ -22,7 +19,7 @@ from app.profile import BusinessProfile
 from app.prompt import build_system_prompt
 from app.state import Conversation
 from comercial_asesor_modelo_real import ModeloObservado, ROOT
-from presupuesto_luk_as02 import BASE, ESCALA, TOPE_USD, LimiteOpenRouter, Medidor, PresupuestoLaboratorio, _unidades
+from presupuesto_luk_as02 import BASE, LimiteOpenRouter, MedidorPiloto, PresupuestoLaboratorio
 
 CASOS = (
     ("Refaccionaria", "Inventario de refacciones por número de parte y conciliación de archivos Excel; capacitar al personal y revisar las existencias de cadenas y balatas.",
@@ -71,8 +68,9 @@ CONTEXTO = (
 
 
 class CrmLectura:
-    def __init__(self, consulta):
+    def __init__(self, consulta, memoria=()):
         self.consulta = consulta
+        self.memoria = memoria
 
     async def _request(self, method, path, **kwargs):
         if (method, path) != ("GET", "/api/bot/comercial"):
@@ -81,35 +79,8 @@ class CrmLectura:
             "consultas": [self.consulta],
             "continuidadConsultas": True,
             "seguimientoConsultas": True,
-            "ecp": {"proyectos": [{"nombre": self.consulta["proyecto"]}], "memoria": []},
+            "ecp": {"proyectos": [{"nombre": self.consulta["proyecto"]}], "memoria": self.memoria},
         })
-
-
-class MedidorPiloto(Medidor):
-    def __init__(self, archivo, inicio=None):
-        super().__init__(archivo)
-        with closing(sqlite3.connect(archivo)) as db:
-            self.inicio = inicio if inicio is not None else db.execute("select coalesce(max(id),0) from intentos").fetchone()[0]
-
-    def reservar(self, importe, disponible):
-        unidades = _unidades(importe)
-        with closing(sqlite3.connect(self.archivo)) as db, db:
-            db.execute("begin immediate")
-            ocupado, incierto, piloto = db.execute("""
-                select coalesce(sum(coalesce(real,reserva)),0),
-                coalesce(sum(reserva) filter (where real is null),0),
-                coalesce(sum(coalesce(real,reserva)) filter (where id>?),0)
-                from intentos
-            """, (self.inicio,)).fetchone()
-            if (piloto + unidades > _unidades(Decimal("0.10")) or ocupado + unidades > _unidades(TOPE_USD)
-                    or Decimal(incierto + unidades) / ESCALA > disponible):
-                raise PresupuestoLaboratorio("La reserva excede el margen autorizado")
-            return db.execute("insert into intentos(reserva) values(?)", (unidades,)).lastrowid
-
-    def saldo_piloto(self):
-        with closing(sqlite3.connect(self.archivo)) as db:
-            return db.execute("select count(*),sum(real),sum(reserva) filter (where real is null) from intentos where id>?",
-                              (self.inicio,)).fetchone()
 
 
 def cargar_anterior():

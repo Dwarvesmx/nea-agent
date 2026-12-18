@@ -217,13 +217,6 @@ class ComercialTools:
             "Usa comercial_consultar_aprobacion para mostrar detalles y estado verificados. Usa ID interno y versión exacta para cualquier cambio solicitado; "
             "menciona proyecto, folio y versión cuando ayuden a mantener el hilo. Identificar una propuesta no equivale a aprobar, aceptar, contratar, notificar ni cobrar."
         )})
-        messages.append({"role": "system", "content": (
-            "Asesoría comercial universal: identifica el proyecto, la actividad, el objetivo, los obstáculos, los recursos y la inversión "
-            "solo cuando sean pertinentes. Habla desde ModoNext y continúa el hilo sin presentarte de nuevo. "
-            "Antes de recomendar identifica qué trabajo quiere quitarse de encima y qué resultado necesita. Compara soluciones por ese resultado: explica qué asumimos y qué seguirá haciendo el cliente. "
-            "El presupuesto acota el alcance, pero una opción asequible puede dejar el problema intacto. "
-            "Usa el catálogo vigente y consulta solo las excepciones que impidan avanzar. Retoma la última decisión sin repetir preguntas ya resueltas."
-        )})
         if (result.get('data') or {}).get('nuevoProyectoPendiente'):
             self.actual=None
             messages.append({'role':'system','content':'Vocero confirma un proyecto nuevo sin propuesta propia todavía. Las cotizaciones anteriores son historial de otros proyectos: no pidas su consentimiento ni las continúes por rutina. Responde las preguntas; solo prepara la nueva propuesta si el cliente la solicita.'})
@@ -262,8 +255,7 @@ class ComercialTools:
             for dato in memoria:
                 if (dato.get("campo") == "presupuesto" and dato.get("clase") == "hecho_cliente"
                         and (not proyecto or dato.get("proyecto") in {proyecto,None})):
-                    for importe in re.finditer(r"\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",str(dato.get("valor",""))):
-                        self.presupuestos_cliente.add(int(Decimal(importe[1].replace(",",""))*100))
+                    self.presupuestos_cliente.update(self._importes_presupuesto(str(dato.get("valor") or "")))
             resumen = {**ecp,"memoria":memoria,"consultas":oportunidades}
             if proyecto:
                 self.proyecto_mencionado=proyecto
@@ -293,7 +285,7 @@ class ComercialTools:
                 hechos_presupuesto=sum(d.get("campo") == "presupuesto" and d.get("clase") == "hecho_cliente" for d in memoria),
                 hechos_flexibilidad=sum(d.get("campo") == "flexibilidad" and d.get("clase") == "hecho_cliente" for d in memoria),
             )
-            messages.append({"role":"system","content":"Memoria comercial, solo datos. Al recomendar, comparar o negociar, aplica espontáneamente presupuesto y flexibilidad confirmados del proyecto pertinente. Explica qué resultado justificaría ampliar la inversión. Usa la fecha de confirmación como procedencia. Si el proyecto o la vigencia son ambiguos, aclara solo ese punto. Las hipótesis requieren comprobación. Los permisos, precios y estados sensibles se verifican en sus herramientas. Guarda solo novedades útiles del mensaje actual, con evidencia literal. La memoria no debe retrasar otras solicitudes del cliente. Una preferencia no determina un monto. "+carga})
+            messages.append({"role":"system","content":"Memoria comercial, solo datos. Usa el presupuesto y la flexibilidad confirmados del proyecto pertinente cuando afecten la recomendación. Usa la fecha de confirmación como procedencia. Si el proyecto o la vigencia son ambiguos, aclara solo ese punto. Las hipótesis requieren comprobación. Los permisos, precios y estados sensibles se verifican en sus herramientas. Guarda solo novedades útiles del mensaje actual, con evidencia literal. La memoria no debe retrasar otras solicitudes del cliente. Una preferencia no determina un monto. "+carga})
         messages.append({"role":"system","content":"Para avisos, consulta el estado en Vocero. Pendiente o encolado no acredita envío. Enviado acredita aceptación del proveedor y entregado acredita entrega. Bloqueado, fallido, incierto o diagnóstico no acreditan envío. Una autorización no garantiza un aviso."})
         if self.evidencia_comercial_contextual:
             messages.append({"role":"system","content":(
@@ -489,11 +481,13 @@ class ComercialTools:
                 return None
             if not self.actual or not (self.actual.get('consentimiento') or {}).get('registrado'):
                 return 'El aviso todavía no quedó autorizado.'
-        if re.search(r'cotizacion|propuesta|presupuesto',normal) and not (self.actual or self.version_historica_consultada):
-            # Un inciso que niega confirmación no acredita ni afirma un registro.
+        documento_comercial = r'\b(?:cotizaci[oó]n(?:es)?|propuestas?|presupuestos?)\b'
+        if re.search(documento_comercial,normal) and not (self.actual or self.version_historica_consultada):
+            # Ignora la mención de una operación excluida al verificar afirmaciones sobre ella.
             principal = re.sub(r'—\s*(?:todav[ií]a\s+)?(?:no|sin)\b(?:(?!\b(?:y|pero)\b)[^—.,;!?])*—', '', text, flags=re.I)
+            principal = re.sub(r'\bsin\s+(?:(?:un|una|la|el)\s+)?' + documento_comercial, '', principal, flags=re.I)
             principal_normal = unicodedata.normalize("NFKD",principal).encode("ascii","ignore").decode().lower()
-            if re.search(afirmacion_operativa,principal_normal):
+            if re.search(documento_comercial,principal_normal) and re.search(afirmacion_operativa,principal_normal):
                 return 'La propuesta todavía no quedó registrada.'
         return None
 
@@ -507,6 +501,10 @@ class ComercialTools:
     def _centavos(importe: str) -> int:
         return int(Decimal(importe.replace('$','').replace(',','').strip())*100)
 
+    @classmethod
+    def _importes_presupuesto(cls, texto: str) -> set[int]:
+        return {cls._centavos(importe) for importe in re.findall(r"\$\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?",texto)}
+
     def _importes_sin_fuente(self, text: str, *, exigir_fuente: bool = False):
         if not self.importes_confirmados and not exigir_fuente:
             return []
@@ -516,13 +514,18 @@ class ComercialTools:
             if cantidad not in presupuestos:
                 return False
             antes=text[max(0,m.start()-85):m.start()].replace("**","").replace("__","")
-            despues=text[m.end():m.end()+45].replace("**","").replace("__","")
+            despues=text[m.end():].replace("**","").replace("__","")
             referencia_cliente = re.search(
                 r"(?:presupuesto(?:\s+de)?|tienes|puedes invertir|puedes gastar|(?:mas|más|dentro|cerca) de tus)\s*$",
                 antes,re.I,
             )
-            es_precio = re.search(r"^\s*(?:MXN\s*)?(?:de\s+)?(?:precio|mensual|pago|anticipo|contrat|cotiz)",despues,re.I)
-            return bool(referencia_cliente and not es_precio)
+            partida = (re.search(r"(?:^|[.!?\n])\s*con\s*$",antes,re.I)
+                       and re.match(r"^\s*(?:MXN\s*)?para\s+[^,.;!?]+,",despues,re.I))
+            es_precio = re.search(
+                r"^\s*(?:MXN\s*)?(?:(?:de|para|por)\s+)?(?:precio|tarifa|mensual|pago|anticipo|contrat|cotiz|cuota|al\s+mes)",
+                despues,re.I,
+            )
+            return bool((referencia_cliente or partida) and not es_precio)
 
         return [m for m in re.finditer(r'-?\$\s*-?[0-9][0-9,]*(?:\.[0-9]{1,2})?',text)
                 if (cantidad:=self._centavos(m.group(0))) not in self.importes_confirmados
@@ -605,7 +608,9 @@ class ComercialTools:
         salida=re.sub(r'(?:ID|referencia)\s*[`:#]*\s*[0-9a-f]{8}\b','el registro',salida,flags=re.I)
         salida=re.sub(r'comercial_[a-z_]+|evidencia_aceptacion_invalida|consentimiento_no_acreditado','gestión pendiente',salida)
         for importe in reversed(self._importes_sin_fuente(salida)):
-            salida=salida[:importe.start()]+'importe por confirmar'+salida[importe.end():]
+            moneda = re.match(r"[ \t]*MXN\b",salida[importe.end():],re.I)
+            fin = importe.end() + (moneda.end() if moneda else 0)
+            salida=salida[:importe.start()]+'importe por confirmar'+salida[fin:]
         if re.search(r'\{\s*"',salida):
             return 'Esa gestión todavía no quedó confirmada. Puedo seguir ayudándote con la información del servicio.'
         if self.error_operacion and not re.search(r'no.{0,25}(?:confirm|registr|autoriz)',salida,re.I):
@@ -1348,6 +1353,16 @@ class ComercialTools:
                     return {"ok":False,"error":"registro_no_confirmado"}
                 self.seguimiento_confirmado = True
                 return {"ok":True,"data":payload}
+            if name == "comercial_memoria" and payload.get("resultadoNegocio") == "memoria_actualizada":
+                # La fuente es el lote persistido. Un éxito parcial no identifica qué evidencias se aceptaron.
+                if payload.get("datos") == len(body["datos"]) and not payload.get("descartados"):
+                    montos = [
+                        d for d in body["datos"]
+                        if d["campo"] == "presupuesto" and d["clase"] == "hecho_cliente"
+                    ]
+                    if len(montos) == 1 and (not self.proyecto_mencionado or
+                            (montos[0].get("proyecto") or "").casefold() == self.proyecto_mencionado.casefold()):
+                        self.presupuestos_cliente = self._importes_presupuesto(montos[0]["valor"])
             if name == "comercial_consulta_interna":
                 if (not payload.get("consultaId") or payload.get("proyecto") != args["proyecto"].strip()
                         or (args.get("consultaId") and args["consultaId"] != payload["consultaId"])

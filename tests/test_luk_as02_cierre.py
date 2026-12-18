@@ -11,7 +11,7 @@ from app.crm import CrmClient
 from app.state import Conversation
 from app.tools import ToolRuntime
 from app.turn import _tool_loop
-from tests.presupuesto_luk_as02 import BASE, MODELO, TOPE_USD, LimiteOpenRouter, Medidor, PresupuestoLaboratorio
+from tests.presupuesto_luk_as02 import BASE, MODELO, TOPE_USD, LimiteOpenRouter, Medidor, MedidorPiloto, PresupuestoLaboratorio
 
 async def test_aprobacion_usa_recibo_contextual_con_version_exacta(respx_mock):
     url = "https://crm.invalid/api/bot/comercial"
@@ -54,6 +54,24 @@ async def test_presupuesto_acumulado_comparte_reservas_y_conserva_incertidumbre(
     a.reservar(saldo - Decimal(".20"),saldo)
     with pytest.raises(PresupuestoLaboratorio):
         Medidor(archivo).reservar(Decimal(".21"),saldo)
+
+
+def test_tramo_sol_comparte_saldo_y_respeta_reservas_historicas(tmp_path):
+    libro = tmp_path / "laboratorio.sqlite"
+    medidor = Medidor(libro)
+    historico = medidor.reservar(Decimal("3.6"), TOPE_USD)
+    medidor.conciliar(historico, Decimal("3.6"))
+    ancla = medidor.reservar(Decimal("0.25"), TOPE_USD)
+    with pytest.raises(PresupuestoLaboratorio):
+        MedidorPiloto(libro, ancla + 1, Decimal("0.19"))
+    primero = MedidorPiloto(libro, ancla, Decimal("0.19"))
+    segundo = MedidorPiloto(libro, ancla, Decimal("0.19"))
+    intento = primero.reservar(Decimal("0.13"), TOPE_USD)
+    with pytest.raises(PresupuestoLaboratorio):
+        segundo.reservar(Decimal("0.03"), TOPE_USD)
+    primero.conciliar(intento, Decimal("0.04"))
+    segundo.reservar(Decimal("0.10"), TOPE_USD)
+    assert segundo.saldo_piloto() == (2, 40_000_000, 100_000_000)
 
 
 async def test_guardia_monetaria_bloquea_antes_del_post(tmp_path):
@@ -472,6 +490,35 @@ def test_mismo_importe_en_presupuesto_y_precio_se_verifica_por_ocurrencia():
     runtime.presupuestos_cliente.add(250000)
     respuesta=runtime.respuesta_verificada("Tendría sentido invertir más de tus $2,500. El precio es $2,500.")
     assert respuesta == "Tendría sentido invertir más de tus $2,500. El precio es importe por confirmar."
+
+
+async def test_acredita_presupuesto_del_lote_vigente_sin_convertirlo_en_tarifa(respx_mock):
+    crm = CrmClient("https://crm.invalid","clave-sintetica")
+    evidencia = "Podemos invertir unos $2,200 al arrancar si nos quita trabajo"
+    presupuesto = {"campo":"presupuesto","clase":"hecho_cliente","evidencia":evidencia,"proyecto":"Curso de cerámica"}
+    ruta = respx_mock.post("https://crm.invalid/api/bot/comercial")
+    try:
+        ruta.respond(200,json={"resultadoNegocio":"memoria_actualizada","datos":1})
+        runtime = ComercialTools(crm,"hilo","despacho","entrada",enabled=True,inbound_text=evidencia)
+        runtime.ecp_disponible = True
+        runtime.importes_confirmados = {149900}
+        assert (await runtime.execute("comercial_memoria",{"datos":[presupuesto]},"guardar"))["ok"]
+        respuesta = ("Con **$2,200 MXN para arrancar** y sin saber si podrán sostener una mensualidad, "
+                     "probaría primero las respuestas guardadas.")
+        assert not runtime.observaciones(respuesta)
+        assert runtime.respuesta_verificada(respuesta) == respuesta
+        assert runtime.importes_no_confirmados("Con $2,200 MXN al mes puedes contratar.") == ["$2,200"]
+        assert runtime.importes_no_confirmados("Con $2,200 de anticipo, empezamos.") == ["$2,200"]
+        assert runtime.respuesta_verificada("Tu tarifa es $2,200 MXN.") == "Tu tarifa es importe por confirmar."
+
+        ruta.respond(200,json={"resultadoNegocio":"memoria_actualizada","datos":1,"descartados":1})
+        parcial = ComercialTools(crm,"hilo","otro","entrada",enabled=True,inbound_text=evidencia)
+        parcial.ecp_disponible = True
+        parcial.importes_confirmados = {149900}
+        assert (await parcial.execute("comercial_memoria",{"datos":[presupuesto]},"parcial"))["ok"]
+        assert parcial.importes_no_confirmados(respuesta) == ["$2,200"]
+    finally:
+        await crm.aclose()
 
 
 def test_respaldo_conserva_recibos_de_consultas_independientes():
