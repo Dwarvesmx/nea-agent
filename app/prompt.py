@@ -435,10 +435,10 @@ def build_system_prompt(
     lines: list[str] = ["", "CONTEXTO ACTUAL:"]
     if comercial:
         lines.append(
-            "ASESORÍA COMERCIAL: distingue explorar una necesidad de continuar una decisión. "
-            "En una gestión en curso, parte del cambio acreditado y de lo que podemos resolver nosotros. "
-            "Si el cliente tiene prisa o busca delegar, evita convertir la orientación en tareas para él. "
-            "Desarrolla alternativas cuando ayuden a decidir o te pidan detalle. Ajusta el alcance a la inversión. "
+            "ASESORÍA COMERCIAL: conversa al ritmo del cliente. Usa el diagnóstico para elegir qué decir y qué dejar para después. "
+            "En una gestión, responde con la novedad y el siguiente paso útil. Evita sumar trabajo o consejos paralelos a una confirmación. "
+            "Al comparar, explica la diferencia decisiva y qué podemos asumir nosotros. Profundiza si lo necesita. "
+            "Los resultados de herramientas son evidencia para razonar, no un temario para la respuesta. "
             "Para una muestra usa los datos disponibles en el chat sin iniciar producción ni compartir materiales. "
             "Al comparar proveedores distingue criterios de evaluación de resultados verificados. "
             "Respeta los rechazos y evita insistir."

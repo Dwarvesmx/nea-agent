@@ -41,7 +41,7 @@ TOOL_SCHEMAS = [
           {"consultaId":{"type":"string"},"proyecto":{"type":"string","maxLength":120},"detalle":{"type":"boolean"},"tipo":{"type":"string","enum":["disponibilidad","precio","alcance","alternativas","descuento","facilidades","condiciones"]}},[]),
     _tool("comercial_consulta_seguimiento","Registra la petición explícita de seguimiento por WhatsApp sobre una consulta administrativa existente. Usa el ID de comercial_consultar_interna. Si comercial_consulta_interna ya confirmó seguimientoSolicitado en este turno, el permiso ya quedó guardado. El recibo acredita el registro de la solicitud. No está programado el envío ni se autoriza una cotización.",
           {"consultaId":{"type":"string"}},["consultaId"]),
-    _tool("comercial_catalogo", "Consulta productos, extras compatibles y condiciones. Indica IDs o una búsqueda por servicio para ver detalles; sin filtro devuelve un índice. Comunica las tarifas de catálogo separadas de la aprobación de una cotización o contratación.", {"ids":{"type":"array","items":{"type":"string"},"maxItems":8},"texto":{"type":"string","maxLength":120}}, []),
+    _tool("comercial_catalogo", "Consulta productos, extras compatibles y condiciones. Indica IDs o una búsqueda por servicio para ver detalles; sin filtro devuelve un índice. Consulta para decidir. Comunica solo condiciones relevantes para la decisión actual, diferenciando tarifa de catálogo y cotización aprobada.", {"ids":{"type":"array","items":{"type":"string"},"maxItems":8},"texto":{"type":"string","maxLength":120}}, []),
     _tool("comercial_buscar_cotizaciones", "Solo lectura. Busca cotizaciones de este hilo por palabras del proyecto, servicio o alcance, fecha comercial, importe, estado, folio antiguo o corto y versión vigente. Usa únicamente pistas confirmadas, sin exigir folio. Usa orden solo cuando el cliente indique un extremo. Con varias opciones relevantes, pide una aclaración breve. Para ver la ficha completa consulta por ID interno.", {
         "texto": {"type": "string"}, "folio": {"type": "string"}, "importeMXN": {"type": "number", "minimum": 0},
         "estado": {"type": "string"}, "version": _REF["version"],
@@ -453,7 +453,7 @@ class ComercialTools:
         if (self.cotizacion_consultada or self.preparacion_confirmada) and self.actual and self.actual.get('estado') in {'aprobada','aceptada'} and re.search(r'precio.{0,55}(?:orientativ|no definitivo|no es final)',normal):
             importe=(self.actual.get('snapshot') or {}).get('importesMXN',{}).get('unico')
             if importe:return f'El importe autorizado para esta versión es {importe}.'
-        if re.search(r'\b(?:no|sin)\b.{0,25}(?:registr|confirm|pagad|cread|generad)|pago.{0,20}(?:pendiente|en verificacion)',normal) and not re.search(r'\b(?:pero ya|ya he|ya esta pagad)\b',normal):
+        if re.search(r'\b(?:no|sin)\b[^,;.!?]{0,25}(?:registr|confirm|pagad|cread|generad)|pago.{0,20}(?:pendiente|en verificacion)',normal) and not re.search(r'\b(?:pero ya|ya he|ya esta pagad)\b',normal):
             return None
         if re.search(r'\b(?:aviso|notificacion)\b',normal) and not normal.rstrip().endswith('?'):
             if re.search(r'\bentregad[oa]\b',normal) and aviso != 'entregado':
@@ -513,7 +513,23 @@ class ComercialTools:
             principal = re.sub(r'—\s*(?:todav[ií]a\s+)?(?:no|sin)\b(?:(?!\b(?:y|pero)\b)[^—.,;!?])*—', '', text, flags=re.I)
             principal = re.sub(r'\bsin\s+(?:(?:un|una|la|el)\s+)?' + documento_comercial, '', principal, flags=re.I)
             principal_normal = unicodedata.normalize("NFKD",principal).encode("ascii","ignore").decode().lower()
-            if re.search(documento_comercial,principal_normal) and re.search(afirmacion_operativa,principal_normal):
+            # La negación directa afecta al predicado, no a las demás operaciones del mensaje.
+            limpio = principal_normal.translate(str.maketrans("", "", "*_"))
+            # Un inciso excluido no atribuye el registro de la consulta a otro documento.
+            # Si contiene una acción afirmada o una coordinación, conservarlo para la guarda.
+            if self.consulta_interna:
+                segmentos = limpio.split(",")
+                limpio = ",".join(
+                    parte for i, parte in enumerate(segmentos)
+                    if not (i and parte.lstrip().startswith("sin ")
+                            and not re.search(afirmacion_operativa, parte)
+                            and not re.search(r"\b(?:y|pero)\b", parte))
+                )
+            afirmada = any(
+                limpio[:accion.start()].split()[-1:] != ["no"]
+                for accion in re.finditer(afirmacion_operativa, limpio)
+            )
+            if re.search(documento_comercial,limpio) and afirmada:
                 return 'La propuesta todavía no quedó registrada.'
         return None
 
@@ -536,6 +552,8 @@ class ComercialTools:
             return []
         presupuestos=self._presupuestos_acreditados()
 
+        patron_importe = r'-?\$\s*-?[0-9](?:[0-9,]*[0-9])?(?:\.[0-9]{1,2})?'
+
         def es_presupuesto(m, cantidad):
             if cantidad not in presupuestos:
                 return False
@@ -554,7 +572,7 @@ class ComercialTools:
             )
             return bool((referencia_cliente or partida) and not es_precio)
 
-        return [m for m in re.finditer(r'-?\$\s*-?[0-9][0-9,]*(?:\.[0-9]{1,2})?',text)
+        return [m for m in re.finditer(patron_importe,text)
                 if (cantidad:=self._centavos(m.group(0))) not in self.importes_confirmados
                 and not es_presupuesto(m,cantidad)]
 

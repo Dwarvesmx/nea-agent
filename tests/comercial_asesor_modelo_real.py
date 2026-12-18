@@ -63,8 +63,9 @@ class ModeloObservado(OpenAiLlm):
 
 class ReproduccionSol:
     """Reproduce decisiones sintéticas históricas con los identificadores del nuevo PostgreSQL."""
-    def __init__(self, caso, limite):
-        ruta = EVIDENCE / f"modelo-real-openai-gpt-6.2-sol-openai-dorados-medium-{caso}-cierre-resultados.json"
+    def __init__(self, caso, limite, origen="cierre"):
+        ruta = EVIDENCE / f"modelo-real-openai-gpt-6.2-sol-openai-dorados-medium-{caso}-{origen}-resultados.json"
+        self.origen = ruta.name
         anterior, = json.loads(ruta.read_text(encoding="utf-8"))
         self.rondas = iter(m["herramientas"] for turno in anterior["uso_por_turno"] for m in turno)
         self.acciones = iter(anterior["choices"])
@@ -183,7 +184,8 @@ async def main():
         llm=ModeloObservado(api_key=key,model=model,base_url=BASE,timeout=timeout,reasoning_effort=esfuerzo)
         await llm._client.close()
         if cierre_sol and "-replay-" in etiqueta:
-            replay = ReproduccionSol(etiqueta.split("-")[0],limite)
+            caso_replay, variante = etiqueta.split("-replay-", 1)
+            replay = ReproduccionSol(caso_replay,limite, "decision" if variante == "decision" else "cierre")
             cliente = httpx.AsyncClient(transport=httpx.MockTransport(replay.responder))
         else:
             cliente=httpx.AsyncClient(event_hooks={"request":[limite.antes],"response":[limite.despues]},timeout=timeout)
@@ -494,7 +496,7 @@ async def main():
             result={'caso':name,'variante':variante,'model':model,'configuracion':f'perfil canónico local; salida limitada a {llm.max_prueba} tokens' ,'messages':messages,'answers':outputs,'uso_por_turno':mediciones,'reservas_reales':reservas,'choices':tracked.choices,'trace':crm.trace,'state':state,'errors':errors,
                 'bloqueos_monetarios':limite.bloqueos if limite else []};results.append(result)
             if replay:
-                result.update(model="reproduccion_sin_inferencia", reservas_estimadas=replay.reservas)
+                result.update(model="reproduccion_sin_inferencia", origen=replay.origen, reservas_estimadas=replay.reservas)
                 assert next(replay.rondas,None) is None and next(replay.acciones,None) is None
                 assert all(v["original"] == v["verificada"] for v in verificaciones)
             result["verificaciones"]=verificaciones

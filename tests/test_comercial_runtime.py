@@ -538,6 +538,18 @@ def test_verificacion_conserva_revision_acreditada_que_excluye_cotizar():
 
     runtime = ComercialTools(None, "hilo", "despacho", "entrada", enabled=True)
     runtime.consulta_interna = {"consultaId": "revision", "resultadoNegocio": "consulta_registrada"}
+    for excluida in ("**No generamos ninguna cotización.**", "No formalizamos la propuesta."):
+        assert runtime.respuesta_verificada(excluida) == excluida
+    assert "propuesta todavía no quedó registrada" in runtime.respuesta_verificada(
+        "No generamos la primera propuesta, ya registramos la segunda cotización."
+    )
+    for inciso in ("**sin generar una cotización**", "sin pedir la propuesta", "sin tramitar presupuestos"):
+        revision = f"Ya quedó registrada la consulta para el negocio, {inciso}."
+        assert runtime.respuesta_verificada(revision) == revision
+    for afirmada in ("Sin anticipo, la cotización quedó registrada.",
+                     "Ya quedó registrada tu cotización, sin generar una segunda propuesta.",
+                     "Sin compromiso, ya registramos la cotización."):
+        assert "propuesta todavía no quedó registrada" in runtime.respuesta_verificada(afirmada)
     salida = "Ya quedó registrada la revisión interna para Florería Dalia, sin cotización."
     assert runtime.respuesta_verificada(salida) == salida
     assert "propuesta todavía no quedó registrada" in runtime.respuesta_verificada(
@@ -808,3 +820,19 @@ def test_clip_sin_envio_corrige_solo_esa_afirmacion():
     salida = herramientas.respuesta_verificada(texto)
     assert salida.startswith("Para retomar tu página podemos revisar el alcance.")
     assert "Todavía no tengo confirmación" in salida and "trámite administrativo" not in salida
+
+
+def test_comparacion_de_tarifa_y_presupuesto_con_puntuacion():
+    from app.comercial_v1 import ComercialTools
+    r = ComercialTools(None,"h","d","m",enabled=True)
+    r.importes_confirmados = {149900}
+    r.presupuestos_cliente = {220000}
+    texto = "Cuesta **$1,499 MXN de alta estándar**, dentro de sus $2,200, sin mensualidad."
+    assert r.importes_no_confirmados(texto) == ["$2,200"]
+    assert "$2,200 MXN" in r.observaciones(texto)[0]
+    con_fuente = texto.replace("sus $2,200", "tu presupuesto de $2,200")
+    assert not r.observaciones(con_fuente)
+    assert r.respuesta_verificada(con_fuente) == con_fuente
+    assert r.importes_no_confirmados("El anticipo es $2,200, más impuestos.") == ["$2,200"]
+    assert r.importes_no_confirmados("Cuesta $1,455, dentro de sus $2,200.") == ["$1,455","$2,200"]
+    assert r.importes_no_confirmados("Cuesta $1,499, dentro de sus $2,200 al mes.") == ["$2,200"]

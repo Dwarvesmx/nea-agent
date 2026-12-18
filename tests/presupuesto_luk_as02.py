@@ -15,9 +15,11 @@ ESCALA = 1_000_000_000
 TOPE_USD = Decimal("4")
 # Tramo de consolidación. No se suman los remanentes del tramo 1058–1072.
 ANCLA_ACEPTACION_SOL = 1072
-TOPE_ACEPTACION_SOL = Decimal("0.18")
-ACUMULADO_SOL = Decimal("4.11")
+ACUMULADO_SOL = Decimal("4.50")
+
 SALDO_INICIAL_SOL = Decimal("0.189511065")
+# Saldo al ancla 1072 más ajuste de la clave, descontando las tres reservas históricas.
+TOPE_ACEPTACION_SOL = SALDO_INICIAL_SOL + (ACUMULADO_SOL - TOPE_USD) - Decimal("0.115398964")
 RUTAS_TEXTO_ACOTADO = {
     ("openai/gpt-6.2-sol", "openai"),
     ("openai/gpt-6-luna", "openai"),
