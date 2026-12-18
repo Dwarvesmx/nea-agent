@@ -176,6 +176,8 @@ async def conversacion(llm, modulo, caso, bitacora, *, contexto=False, cronologi
 
 
 async def main():
+    if "--comparativa-luna" not in sys.argv[1:]:
+        raise PresupuestoLaboratorio("Luna es una referencia comparativa. Para validar al Asesor usa aceptacion_sol_asesor.py")
     ruta = Path(os.environ["NEA_MODELO_ENV"])
     vals = dict(l.split("=",1) for l in ruta.read_text(encoding="utf-8-sig").splitlines()
                 if "=" in l and not l.lstrip().startswith("#"))
