@@ -519,6 +519,12 @@ async def test_respuestas_incompletas_no_confirman_cotizacion_ni_consentimiento(
     t=ComercialTools(crm,"conv","d","m",enabled=True)
     assert not (await t.execute('comercial_preparar',{'conceptos':[{'productoId':'p','cantidad':1}]},'crear'))['ok']
     assert 'propuesta todavía no quedó registrada' in t.respuesta_verificada('He registrado tu cotización')
+    asesoria = ComercialTools(crm,"conv","asesoria","m",enabled=True)
+    orientacion = "Como alternativa de trabajo, plantearía la propuesta —todavía no como una configuración ya confirmada— así."
+    assert asesoria.respuesta_verificada(orientacion) == orientacion
+    assert 'propuesta todavía no quedó registrada' in asesoria.respuesta_verificada(
+        'Tu cotización está registrada —todavía no como una configuración ya confirmada—.'
+    )
     assert not (await t.execute('comercial_solicitar_aprobacion',{'cotizacionId':'q','version':1,'avisar':True},'aviso-sin-propuesta'))['ok']
     assert route.call_count == 1
     t=ComercialTools(crm,"conv","d2","m2",enabled=True)

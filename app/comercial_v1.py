@@ -463,7 +463,8 @@ class ComercialTools:
                 return 'El enlace te mostrará los métodos de pago disponibles.'
             if re.search(r'(?:te (?:envie|mande|comparti|envio)|(?:envie|mande|comparti|enviado)).{0,35}(?:enlace|link)|(?:enlace|link).{0,25}enviad', normal) and (self.clip_resultado or {}).get('envio') != 'completado':
                 return 'Todavía no tengo confirmación del envío del enlace.'
-        afirmacion=bool(re.search(r'\b(?:registr(?:ad[oa]s?|e|amos)|anot(?:ad[oa]s?|e|amos)|guard(?:ad[oa]s?|e|amos)|cread[oa]s?|gener(?:ad[oa]s?|e|amos)|confirm(?:ad[oa]s?|e|amos)|formaliz(?:ad[oa]s?|e|amos)|complet(?:ad[oa]s?|e|amos)|pagad[oa]s?)\b',normal) or re.search(r'(?:pedido|contratacion).{0,25}(?:list[oa]|hech[oa])',normal))
+        afirmacion_operativa = r'\b(?:registr(?:ad[oa]s?|e|amos)|anot(?:ad[oa]s?|e|amos)|guard(?:ad[oa]s?|e|amos)|cread[oa]s?|gener(?:ad[oa]s?|e|amos)|confirm(?:ad[oa]s?|e|amos)|formaliz(?:ad[oa]s?|e|amos)|complet(?:ad[oa]s?|e|amos)|pagad[oa]s?)\b'
+        afirmacion=bool(re.search(afirmacion_operativa,normal) or re.search(r'(?:pedido|contratacion).{0,25}(?:list[oa]|hech[oa])',normal))
         if not afirmacion or normal.rstrip().endswith('?'):
             return None
         if ('pagado' in normal or 'pagada' in normal or re.search(r'pago.{0,30}confirmad',normal)) and (not self.pedido or self.pedido.get('estado')!='pagado'):
@@ -489,7 +490,11 @@ class ComercialTools:
             if not self.actual or not (self.actual.get('consentimiento') or {}).get('registrado'):
                 return 'El aviso todavía no quedó autorizado.'
         if re.search(r'cotizacion|propuesta|presupuesto',normal) and not (self.actual or self.version_historica_consultada):
-            return 'La propuesta todavía no quedó registrada.'
+            # Un inciso que niega confirmación no acredita ni afirma un registro.
+            principal = re.sub(r'—\s*(?:todav[ií]a\s+)?(?:no|sin)\b(?:(?!\b(?:y|pero)\b)[^—.,;!?])*—', '', text, flags=re.I)
+            principal_normal = unicodedata.normalize("NFKD",principal).encode("ascii","ignore").decode().lower()
+            if re.search(afirmacion_operativa,principal_normal):
+                return 'La propuesta todavía no quedó registrada.'
         return None
 
     def _presupuestos_acreditados(self) -> set[int]:
