@@ -509,6 +509,7 @@ async def test_acredita_presupuesto_del_lote_vigente_sin_convertirlo_en_tarifa(r
         assert runtime.respuesta_verificada(respuesta) == respuesta
         assert runtime.importes_no_confirmados("Con $2,200 MXN al mes puedes contratar.") == ["$2,200"]
         assert runtime.importes_no_confirmados("Con $2,200 de anticipo, empezamos.") == ["$2,200"]
+        assert runtime.importes_no_confirmados("Con $2,200 para la instalación, podemos empezar.") == ["$2,200"]
         assert runtime.respuesta_verificada("Tu tarifa es $2,200 MXN.") == "Tu tarifa es importe por confirmar."
 
         ruta.respond(200,json={"resultadoNegocio":"memoria_actualizada","datos":1,"descartados":1})

@@ -522,7 +522,8 @@ class ComercialTools:
             partida = (re.search(r"(?:^|[.!?\n])\s*con\s*$",antes,re.I)
                        and re.match(r"^\s*(?:MXN\s*)?para\s+[^,.;!?]+,",despues,re.I))
             es_precio = re.search(
-                r"^\s*(?:MXN\s*)?(?:(?:de|para|por)\s+)?(?:precio|tarifa|mensual|pago|anticipo|contrat|cotiz|cuota|al\s+mes)",
+                r"^\s*(?:MXN\s*)?(?:(?:de|para|por)\s+)?(?:(?:el|la|un|una)\s+)?"
+                r"(?:precio|tarifa|mensual|pago|anticipo|contrat|cotiz|cuota|al\s+mes|instalaci[oó]n)",
                 despues,re.I,
             )
             return bool((referencia_cliente or partida) and not es_precio)
