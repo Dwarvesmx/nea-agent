@@ -61,6 +61,37 @@ class ModeloObservado(OpenAiLlm):
             with (EVIDENCE/'respuestas-vacias.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(meta)+'\n')
         return result
 
+class ReproduccionSol:
+    """Reproduce decisiones sintéticas históricas con los identificadores del nuevo PostgreSQL."""
+    def __init__(self, caso, limite):
+        ruta = EVIDENCE / f"modelo-real-openai-gpt-6.2-sol-openai-dorados-medium-{caso}-cierre-resultados.json"
+        anterior, = json.loads(ruta.read_text(encoding="utf-8"))
+        self.rondas = iter(m["herramientas"] for turno in anterior["uso_por_turno"] for m in turno)
+        self.acciones = iter(anterior["choices"])
+        self.textos = iter(v["original"] for v in anterior["verificaciones"])
+        self.reservas = []
+        self.limite = limite
+
+    def responder(self, request):
+        cuerpo = json.loads(request.content)
+        self.reservas.append(str(self.limite.tarifa_entrada * (len(request.content) + 4096)
+                                 + self.limite.tarifa_salida * cuerpo["max_tokens"]))
+        n = next(self.rondas)
+        calls = []
+        for indice in range(n):
+            accion = next(self.acciones)
+            args = accion["arguments"]
+            for campo, coleccion, clave in (("consultaId", "consultas", "id"), ("decisionId", "decisiones", "decisionId")):
+                if campo in args:
+                    objeto, = getattr(self.runtime, coleccion)
+                    args[campo] = objeto[clave]
+            calls.append({"id":f"replay-{len(self.reservas)}-{indice}", "type":"function",
+                          "function":{"name":accion["name"],"arguments":json.dumps(args,ensure_ascii=False)}})
+        mensaje = {"role":"assistant","tool_calls":calls} if calls else {"role":"assistant","content":next(self.textos)}
+        return httpx.Response(200,json={"id":"replay","model":cuerpo["model"],"choices":[
+            {"index":0,"message":mensaje,"finish_reason":"tool_calls" if calls else "stop"}]})
+
+
 class TrazaModelo:
     def __init__(self,llm):self.llm=llm;self.choices=[]
     async def complete(self,messages,tools):
@@ -104,6 +135,7 @@ async def main():
     modo = os.getenv("COMERCIAL_FOCAL")
     etiqueta = os.getenv("COMERCIAL_COMPARATIVA_REV","")
     cierre_sol = modo == "dorados" and etiqueta.split("-",1)[0] in {"s01", "s02"}
+    replay = None
     caso_contextos = modo == "comparativa" and etiqueta in {"contextos-dev","contextos-dev-final","contextos-dev-revalidado"}
     if etiqueta and (modo not in {"comparativa","dorados"} or not re.fullmatch(r"[a-z0-9-]{1,40}", etiqueta)):
         raise PresupuestoLaboratorio("Identificador de evidencia inválido")
@@ -119,7 +151,8 @@ async def main():
         if (not laboratorio or model != "openai/gpt-6.2-sol" or os.getenv("COMERCIAL_FOCAL_PROVIDER") != "openai"
                 or os.getenv("COMERCIAL_FOCAL_REASONING") != "medium" or ampliado):
             raise PresupuestoLaboratorio("El cierre del Asesor requiere Sol Medium por OpenRouter y OpenAI")
-        evidencia_sol = EVIDENCE / f"modelo-real-openai-gpt-6.2-sol-openai-dorados-medium-{etiqueta}-resultados.json"
+        prefijo = "replay" if "-replay-" in etiqueta else "modelo-real"
+        evidencia_sol = EVIDENCE / f"{prefijo}-openai-gpt-6.2-sol-openai-dorados-medium-{etiqueta}-resultados.json"
         if evidencia_sol.exists():
             raise PresupuestoLaboratorio("Ya existe evidencia del caso solicitado")
         limites = (1536, 2048)
@@ -149,7 +182,11 @@ async def main():
             raise PresupuestoLaboratorio("Esfuerzo experimental inválido")
         llm=ModeloObservado(api_key=key,model=model,base_url=BASE,timeout=timeout,reasoning_effort=esfuerzo)
         await llm._client.close()
-        cliente=httpx.AsyncClient(event_hooks={"request":[limite.antes],"response":[limite.despues]},timeout=timeout)
+        if cierre_sol and "-replay-" in etiqueta:
+            replay = ReproduccionSol(etiqueta.split("-")[0],limite)
+            cliente = httpx.AsyncClient(transport=httpx.MockTransport(replay.responder))
+        else:
+            cliente=httpx.AsyncClient(event_hooks={"request":[limite.antes],"response":[limite.despues]},timeout=timeout)
         llm._client=AsyncOpenAI(api_key=key,base_url=BASE,http_client=cliente,max_retries=0,timeout=timeout)
     else:
         limite = None
@@ -278,6 +315,8 @@ async def main():
                         historial = messages[1:][-ventana:]
                         if name == "acompanamiento_luk_as02" and number == 2:
                             historial = [messages[-1]]  # ECP sin copiar mensajes de los turnos previos.
+                        if replay:
+                            replay.runtime = runtime._comercial
                         answer=await _tool_loop(ctx,[messages[0],*historial],runtime)
                 except (LlmExhausted,ConsumoBloqueado,TimeoutError):answer='[PRUEBA: modelo sin respuesta válida]'
                 finally: consumo_actual.reset(contexto)
@@ -454,6 +493,10 @@ async def main():
                 "laboratorio-luk-as02",conv)] if pool else []
             result={'caso':name,'variante':variante,'model':model,'configuracion':f'perfil canónico local; salida limitada a {llm.max_prueba} tokens' ,'messages':messages,'answers':outputs,'uso_por_turno':mediciones,'reservas_reales':reservas,'choices':tracked.choices,'trace':crm.trace,'state':state,'errors':errors,
                 'bloqueos_monetarios':limite.bloqueos if limite else []};results.append(result)
+            if replay:
+                result.update(model="reproduccion_sin_inferencia", reservas_estimadas=replay.reservas)
+                assert next(replay.rondas,None) is None and next(replay.acciones,None) is None
+                assert all(v["original"] == v["verificada"] for v in verificaciones)
             result["verificaciones"]=verificaciones
             result["reparaciones"]=reparaciones
             print(json.dumps({'caso':name,'resultado':'OK' if not errors else 'FALLO','errors':errors,'tools':[c['name'] for c in tracked.choices]},ensure_ascii=False),flush=True)
@@ -464,7 +507,8 @@ async def main():
                 sufijo += '-ampliado'
             if etiqueta:
                 sufijo += "-"+etiqueta
-            EVIDENCE.mkdir(parents=True,exist_ok=True);(EVIDENCE/('modelo-real-'+model.replace('/','-')+sufijo+'-resultados.json')).write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
+            prefijo = 'replay-' if replay else 'modelo-real-'
+            EVIDENCE.mkdir(parents=True,exist_ok=True);(EVIDENCE/(prefijo+model.replace('/','-')+sufijo+'-resultados.json')).write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
             await crm.aclose()
         if dorado:
             turnos=dorado["mensajes"]

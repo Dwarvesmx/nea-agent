@@ -26,6 +26,11 @@ ESFUERZO = "medium"
 PROVEEDOR = "openai"
 MAX_SALIDA = 1536
 CASOS = {
+    "restauracion": (
+        "Restauración de muebles", "Se nos traspapelan las fotos y luego nadie sabe qué trabajo aprobó cada cliente.",
+        "El equipo puede preparar una muestra con un ejemplo inventado. El enlace al sistema contable sigue sin validarse.",
+        "Me agarraste saliendo a recoger un sillón. ¿Ya me pueden quitar eso de encima o tengo que armar algo? Lo de las clases va aparte.",
+    ),
     "avance": (
         "Taller agrícola", "Ordenar servicios por temporada, ubicar maquinaria y asignar llamadas perdidas.",
         "El equipo puede evaluar una muestra de una llamada perdida, sin datos personales.",
@@ -49,6 +54,9 @@ CASOS = {
 }
 
 
+CASOS["rio"] = CASOS["continuidad"]
+
+
 async def preparar(caso):
     proyecto, alcance, resolucion, pregunta = CASOS[caso]
     perfil = BusinessProfile(agent_name="Lukas", instructions=Path("docs/lukas-asesor-v1.md").read_text(encoding="utf-8"))
@@ -58,7 +66,7 @@ async def preparar(caso):
                 {"role": "assistant", "content": "La revisión quedó registrada y sigue en curso."},
                 {"role": "user", "content": pregunta}]
     memoria = []
-    if caso == "continuidad":
+    if caso in {"continuidad","rio"}:
         presupuesto = "Tengo $1,750 MXN para iniciar; solo subiría si disminuye el tiempo que paso contestando."
         mensajes.insert(2, {"role": "user", "content": presupuesto})
         memoria = [{"campo": "presupuesto", "clase": "hecho_cliente", "valor": presupuesto, "proyecto": proyecto}]

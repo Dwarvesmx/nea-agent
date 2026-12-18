@@ -13,8 +13,11 @@ MAX_SALIDA = 8192
 MAX_SALIDA_COMPLEJA = 16384
 ESCALA = 1_000_000_000
 TOPE_USD = Decimal("4")
-ANCLA_ACEPTACION_SOL = 1058
-TOPE_ACEPTACION_SOL = Decimal("0.19")
+# Tramo de consolidación. No se suman los remanentes del tramo 1058–1072.
+ANCLA_ACEPTACION_SOL = 1072
+TOPE_ACEPTACION_SOL = Decimal("0.18")
+ACUMULADO_SOL = Decimal("4.11")
+SALDO_INICIAL_SOL = Decimal("0.189511065")
 RUTAS_TEXTO_ACOTADO = {
     ("openai/gpt-6.2-sol", "openai"),
     ("openai/gpt-6-luna", "openai"),
@@ -64,6 +67,8 @@ class MedidorPiloto(Medidor):
     def __init__(self, archivo, inicio=None, tope=Decimal("0.10")):
         super().__init__(archivo)
         self.tope = tope
+        self.limite_clave = TOPE_USD
+        self.acumulado = ACUMULADO_SOL if (inicio, tope) == (ANCLA_ACEPTACION_SOL, TOPE_ACEPTACION_SOL) else TOPE_USD
         with closing(sqlite3.connect(archivo)) as db:
             ultimo = db.execute("select coalesce(max(id),0) from intentos").fetchone()[0]
         if inicio is not None and not 0 <= inicio <= ultimo:
@@ -80,7 +85,11 @@ class MedidorPiloto(Medidor):
                 coalesce(sum(coalesce(real,reserva)) filter (where id>?),0)
                 from intentos
             """, (self.inicio,)).fetchone()
-            if (piloto + unidades > _unidades(self.tope) or ocupado + unidades > _unidades(TOPE_USD)
+            if self.acumulado == ACUMULADO_SOL:
+                # GET /key puede reflejar las solicitudes con retraso.
+                saldo_base = SALDO_INICIAL_SOL + (self.limite_clave - TOPE_USD)
+                disponible = min(disponible, saldo_base - Decimal(piloto) / ESCALA)
+            if (piloto + unidades > _unidades(self.tope) or ocupado + unidades > _unidades(self.acumulado)
                     or Decimal(incierto + unidades) / ESCALA > disponible):
                 raise PresupuestoLaboratorio("La reserva excede el margen autorizado")
             return db.execute("insert into intentos(reserva) values(?)", (unidades,)).lastrowid
@@ -150,9 +159,11 @@ class LimiteOpenRouter:
         doc = await self.control.get("/key")
         doc.raise_for_status()
         dato = doc.json()["data"]
-        if (dato.get("limit") is None or _usd(dato["limit"]) > TOPE_USD or dato.get("limit_reset") is not None
+        if (dato.get("limit") is None or _usd(dato["limit"]) > getattr(self.medidor, "acumulado", TOPE_USD) or dato.get("limit_reset") is not None
                 or dato.get("is_management_key") or _usd(dato.get("byok_usage",0))):
             raise PresupuestoLaboratorio("La credencial no acredita un límite independiente, acumulado y sin BYOK")
+        if isinstance(self.medidor, MedidorPiloto):
+            self.medidor.limite_clave = _usd(dato["limit"])
         return _usd(dato.get("limit_remaining"))
 
     async def antes(self, request: httpx.Request) -> None:

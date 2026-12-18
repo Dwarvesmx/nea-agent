@@ -667,3 +667,85 @@ async def test_referencia_implicita_orienta_el_ecp_y_no_habilita_mutaciones(resp
         assert rechazo["error"]=="version_historica_solo_consulta"
     finally:
         await crm.aclose()
+
+
+async def test_novedad_fuera_de_seis_y_presupuesto_de_otro_proyecto(respx_mock):
+    from datetime import datetime, timezone
+    crm = CrmClient("http://crm.test", "ficticia")
+    consultas = [dict(id=str(i), proyecto=f"Tienda {i}", estado="pendiente") for i in range(8)]
+    consultas[-1].update(estado="resuelta", actualizadaEn="2026-12-18T14:30:00Z", respuesta="Evaluación autorizada")
+    consultas[0]["actualizadaEn"] = "fecha inválida"
+    memoria = [dict(proyecto="Tienda 2", clase="hecho_cliente", campo="presupuesto", valor="$900")]
+    respx_mock.get("http://crm.test/api/bot/comercial").respond(
+        200, json={"consultas":consultas, "ecp":{"memoria":memoria,"proyectos":[]}})
+    runtime = ComercialTools(crm,"hilo","d","m",enabled=True,inbound_text="¿Hay algo nuevo para Tienda 7?",
+                              ultima_respuesta=datetime(2026,12,18,13,tzinfo=timezone.utc))
+    mensajes = []
+    try:
+        await runtime.iniciar(mensajes)
+        bloque = next(m["content"] for m in mensajes if m["content"].startswith("Memoria comercial"))
+        indice = json.loads(bloque[bloque.index("{"):])["consultas"]
+        assert indice[0]["id"] == "7"
+        assert indice[0]["actualizadaDespuesDeMiUltimaRespuesta"]
+        assert "actualizadaDespuesDeMiUltimaRespuesta" not in next(x for x in indice if x["id"]=="0")
+        assert "Evaluación autorizada" not in bloque
+        assert not runtime.presupuestos_cliente
+        estado = await runtime.execute("comercial_consulta",{"operacion":"retomar","consultaId":"7"},"leer")
+        assert estado["data"]["actualizadaDespuesDeMiUltimaRespuesta"]
+        assert "Evaluación autorizada" in estado["data"]["textoParaCliente"]
+    finally:
+        await crm.aclose()
+
+
+async def test_revocacion_invalida_vista_del_turno_sin_borrar_recibo(respx_mock):
+    crm = CrmClient("http://crm.test","synthetic-key")
+    try:
+        runtime = ComercialTools(crm,"hilo","d","m",enabled=True,
+                                 fragmentos=(("m","Prefiero volver yo"),))
+        runtime.decisiones_contextuales = runtime.seguimiento_consultas = True
+        runtime.consultas = [dict(id=x, proyecto=x, estado="pendiente", seguimientoSolicitado=True,
+                                 seguimientoVigente=True) for x in ("a","b")]
+        recibo = dict(consultaId="a", proyecto="a", estado="pendiente", resultadoNegocio="consulta_registrada",
+                      seguimientoSolicitado=True)
+        runtime.consulta_interna = recibo
+        runtime.operaciones_confirmadas["a"] = {"ok":True,"data":recibo}
+        respx_mock.post("http://crm.test/api/bot/comercial").respond(
+            200,json={"consultaId":"a","resultadoNegocio":"seguimiento_revocado"})
+        resultado = await runtime.execute("comercial_decision",
+            {"operacion":"revocar","consultaId":"a","evidencia":"Prefiero volver yo"},"revocar")
+        assert resultado["ok"]
+        for ref in ("a","b"):
+            lectura = await runtime.execute("comercial_consulta",{"operacion":"retomar","consultaId":ref},ref)
+            assert lectura["data"]["seguimientoVigente"] is (ref=="b")
+        assert recibo["seguimientoSolicitado"] is True
+        assert "cancelé" in runtime.respaldo_cuota()
+        assert "registrado tu permiso" not in runtime.respaldo_cuota()
+        assert "aviso" not in runtime.respaldo_consulta()
+    finally:
+        await crm.aclose()
+
+
+def test_saldo_proveedor_retrasado_conserva_reservas(tmp_path, monkeypatch):
+    from tests import presupuesto_luk_as02 as lab
+    archivo = tmp_path / "libro.sqlite"
+    base = Medidor(archivo)
+    ancla = base.reservar(Decimal("0.115398964"), TOPE_USD)
+    monkeypatch.setattr(lab,"ANCLA_ACEPTACION_SOL",ancla)
+    tramo = MedidorPiloto(archivo,ancla,lab.TOPE_ACEPTACION_SOL)
+    previo = tramo.reservar(Decimal("0.0636875"),lab.SALDO_INICIAL_SOL)
+    tramo.conciliar(previo,Decimal("0.0098355"))
+    with pytest.raises(PresupuestoLaboratorio):
+        tramo.reservar(Decimal("0.065"),lab.SALDO_INICIAL_SOL)
+    tramo.reservar(Decimal("0.063"),lab.SALDO_INICIAL_SOL)
+
+
+def test_traza_de_ajuste_sin_texto_ni_identificadores(monkeypatch):
+    eventos = []
+    monkeypatch.setattr("app.comercial_v1.registrar_llm",lambda evento,**datos: eventos.append((evento, datos)))
+    r = ComercialTools(None,"cliente-privado","despacho-privado","mensaje-privado",enabled=True)
+    r.importes_confirmados = {150000}
+    salida = r.respuesta_verificada("Mejor empezar por las reservas. El precio es $800 MXN.")
+    assert "Mejor empezar por las reservas." in salida and "$800" not in salida
+    evento, datos = eventos[-1]
+    assert evento == "ajuste_comercial" and datos["importes"] == 1 and len(datos["turno_hash"]) == 64
+    assert not any(valor in str(datos) for valor in ("privado","800","reservas"))
