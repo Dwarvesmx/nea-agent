@@ -158,6 +158,7 @@ class ComercialTools:
         self.seguimiento_gestion = False
         self.seguimiento_gestion_contextual = False
         self.evidencia_comercial_contextual = False
+        self.aceptacion_con_evidencia = False
         self.permisos_seguimiento: list[dict] = []
         self.comparar_alternativas = False
         self.continuidad_propuestas = False
@@ -197,6 +198,15 @@ class ComercialTools:
             messages.append({"role":"system","content":"No se pudo comprobar el estado comercial. No afirmes operaciones ni crees una propuesta para resolver un error."})
             return None
         datos = result.get('data') or {}
+        if isinstance(medios := datos.get("mediosPagoInformativos"), dict):
+            messages.append({"role":"system","content":(
+                "Medios de pago según configuración de Vocero para este chat: "
+                + json.dumps(medios, ensure_ascii=False)
+                + ". Si porPedido es true, su aplicación depende del pedido autorizado. "
+                "Responde preguntas informativas con estos datos, incluso antes de aceptar. Una lista vacía significa "
+                "que no hay medios verificados para ofrecer aquí. Una consulta de medios no requiere consulta interna, "
+                "aceptación, pedido ni enlace. Una preferencia, o mencionar varias opciones, no acredita un pago."
+            )})
         if self.continuidad_consultas and self.consultas:
             messages.append({"role":"system","content":(
                 "Si el cliente aporta datos solicitados para una consulta identificada, incorpóralos con evaluar y el mismo consultaId, incluso si hubo una respuesta o aviso anterior. "
@@ -316,10 +326,11 @@ class ComercialTools:
         if self.evidencia_comercial_contextual:
             messages.append({"role":"system","content":(
                 "Asesora y compara alternativas en conversación sin pedir permiso adicional. Si el cliente solicita una propuesta "
-                "o un cambio de alcance, cita la evidencia literal del turno al preparar. Para aceptar con evidencia contextual, "
-                "el cliente debe estar respondiendo a un aviso entregado de la versión aprobada, y debe aceptar la propuesta "
-                "inequívocamente. Un agradecimiento o un permiso de comunicación no aceptan la contratación. "
-                "Reutiliza el permiso de seguimiento aplicable de la misma gestión para avisos y continuidad.")})
+                "o un cambio de alcance, cita la evidencia literal del turno al preparar. "
+                "Reutiliza el permiso de seguimiento aplicable de la misma gestión para avisos y continuidad."
+                + ("" if self.aceptacion_con_evidencia else
+                   " Para aceptar con evidencia contextual, el cliente debe responder a un aviso entregado de la versión aprobada.")
+            )})
         if self.aviso_aprobacion_contextual:
             messages.append({"role":"system","content":"Usa comercial_decision con gestion aviso_aprobacion para permisos de aviso de una cotización identificada y su versión vigente. Prepara la pregunta si vas a ofrecer el aviso. Responde usando la decisión pendiente si el cliente contesta esa pregunta. Usa autorizar o revocar para la petición espontánea claramente referida. No reutilices preguntas históricas sin decisión acreditada."})
         if self.seguimiento_gestion:
@@ -739,6 +750,24 @@ class ComercialTools:
     def _con_evidencia_comercial(self, herramienta: dict) -> dict:
         funcion = herramienta["function"]
         nombre = funcion["name"]
+        if nombre == "comercial_aceptar" and self.aceptacion_con_evidencia:
+            parametros = funcion["parameters"]
+            return {**herramienta,"function":{**funcion,
+                "description":(
+                    "Registra una aceptación inequívoca e incondicional de la versión aprobada. Usa explicita cuando "
+                    "el mensaje leído completo acepta las condiciones vigentes aunque también pregunte cómo pagar. "
+                    "Usa respuesta solo para una afirmación breve que contesta al aviso entregado de esa misma versión. "
+                    "Una condición nueva, falta de decisión, comparación, permiso, preferencia de pago, negativa "
+                    "o revocación no aceptan. Si varias propuestas podrían corresponder, identifica primero el proyecto. "
+                    "Solo contrata después de un recibo válido de aceptación."
+                ),"parameters":{**parametros,
+                    "properties":{**parametros["properties"],
+                        "evidencia":{"type":"string","minLength":1,"maxLength":300,"description":"Cita literal que acredita la decisión del cliente en su mensaje."},
+                        "tipoAceptacion":{"type":"string","enum":["explicita","respuesta"]},
+                        "referenciaAceptacion":{"type":"string","maxLength":180,"description":"Nombre exacto del proyecto o folio, solo si aparecen literalmente en el mensaje y corresponden a la decisión."},
+                        "importeAceptado":{"type":"integer","minimum":0,"description":"Importe único en centavos MXN, solo si el cliente lo expresa en cifras y declara aceptarlo."},
+                        "versionAceptada":{"type":"integer","minimum":1,"description":"Número de versión solo si el cliente la menciona explícitamente."}},
+                    "required":[*parametros["required"],"evidencia","tipoAceptacion"]}}}
         if not self.evidencia_comercial_contextual or nombre not in {"comercial_preparar","comercial_aceptar"}:
             return herramienta
         parametros = funcion["parameters"]
@@ -1165,7 +1194,7 @@ class ComercialTools:
                         "detalle":"La cotización no coincide con el proyecto mencionado. Para recuperar otro proyecto, busca su referencia."}
         referencia = (args.get("cotizacionId"), args.get("version"))
         referencia_contextual = (
-            self.evidencia_comercial_contextual and name == "comercial_aceptar" and isinstance(args.get("evidencia"), str)
+            (self.evidencia_comercial_contextual or self.aceptacion_con_evidencia) and name == "comercial_aceptar" and isinstance(args.get("evidencia"), str)
         ) or (
             name == "comercial_contratar" and referencia in self.aceptaciones_del_turno
         )
@@ -1512,6 +1541,7 @@ class ComercialTools:
                     self.decisiones = payload.get("decisiones") or []
                     self.modalidades_comerciales = payload.get("modalidadesComerciales") is True
                 self.clip_disponible = payload.get('clipDisponible') is True
+                self.aceptacion_con_evidencia = payload.get("aceptacionConEvidencia") is True
                 self.cobros_generales = payload.get('cobrosGenerales') is True
                 self.pedidos_spei.update(p['cotizacion_id'] for p in payload.get('pedidos', [])
                                          if (p.get('opcionesPago') or {}).get('actual') == 'spei' and p.get('cotizacion_id'))
